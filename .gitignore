@@ -7,3 +7,4 @@ dist/
 __pycache__/
 *.spec
 .remember/
+test_scope.py

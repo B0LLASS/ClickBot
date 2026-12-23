@@ -541,44 +541,103 @@ def walk_step(hsv, now):
     turn_camera(nav["off"] or 1, 0.12)
     return "search: looking for strip"
 
-aim = {"x": 0, "dir": 1, "row": 0, "seen": None, "sign": False}
-sign_rows = (0.43, 0.39, 0.35)   # where to hold the MAX RANGE sign; smaller aims lower
+sign_heights = (0.43, 0.39, 0.35)   # where to hold the MAX RANGE sign; smaller aims lower
+look_points = (0.0, 0.35, -0.35)    # where to look, in scope widths from the start
+scope_side = 360
 
-def scope_step(hsv, rarities):
+def new_hunt():
+    return {"mode": "probe", "wait": 0.0, "gain": 1.0, "probe": 30, "still": None,
+            "pos": [0.0, 0.0], "targets": [], "look": 0, "seen": None, "shots": 0, "skip": 0.0}
+
+hunt = new_hunt()
+
+def scope_view(hsv):
+    """Brightness of the square inside the scope, plus real pixels per view pixel."""
+    h, w = hsv.shape[:2]
+    half = int(h * 0.32)
+    view = hsv[h//2-half:h//2+half, w//2-half:w//2+half, 2]
+    return cv2.resize(view, (scope_side, scope_side), interpolation=cv2.INTER_AREA), 2 * half / scope_side
+
+def moving_animals(before, after, scale):
+    """Offsets from the crosshair, in real pixels, of things that moved. Nearest first."""
+    m = (cv2.absdiff(before, after) > 28).astype(np.uint8)
+    m[:int(scope_side*0.30)] = 0                 # clouds and flags
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    m = cv2.dilate(m, np.ones((9, 9), np.uint8))
+    if m.mean() > 0.5: return []                 # the whole view moved, not the animals
+    n, _, stats, centres = cv2.connectedComponentsWithStats(m)
+    c = scope_side / 2
+    found = [((x - c) * scale, (y - c) * scale) for (x, y), st in zip(centres[1:], stats[1:])
+             if st[cv2.CC_STAT_AREA] > 120]
+    return sorted(found, key=lambda t: t[0]**2 + t[1]**2)[:6]
+
+def scope_move(dx, dy):
+    """Move the aim by real screen pixels."""
+    hid_move(round(dx / hunt["gain"]), round(dy / hunt["gain"]))
+    hunt["pos"][0] += dx; hunt["pos"][1] += dy
+
+def scope_step(hsv, rarities, now):
     """One look through the scope. Returns (phase, fired)."""
     knob = scope_range(hsv)
     if knob is None or knob > 0.36:
         # Never shoot before max range: a lower knob aims at an earlier world.
         _hold_w(True)
-        aim.update(x=0, dir=1, row=0, seen=None, sign=False)
+        hunt.update(new_hunt())
         return "scope: going to best world", False
     _hold_w(False)
-    name = find_rarity(hsv, rarities)
+    name = find_rarity(hsv, rarities) if now >= hunt["skip"] else None
     if name:
-        if aim["seen"] == name:
-            aim["seen"] = None
+        if hunt["seen"] == name:
+            hunt["seen"] = None
+            hunt["shots"] += 1
+            if hunt["shots"] >= 3:               # shots are not landing, try another animal
+                hunt.update(shots=0, skip=now + 1.0, mode="look", targets=[])
             hid_lclick()
             return f"shoot:{name}", True
-        aim["seen"] = name
+        hunt["seen"] = name
         return f"locking on:{name}", False
-    aim["seen"] = None
-    sign = max_range_height(hsv)
-    tilt = 0
-    if sign is not None:
-        aim["sign"] = True
-        off = sign - sign_rows[aim["row"] % 3]
-        if abs(off) > 0.015:
-            tilt = int(np.clip(off * hsv.shape[0] * 0.15, -12, 12))
-    # shortcut: fixed sweep size, tune if the scope pans too far or too little
-    step = 0 if abs(tilt) > 6 else 10 * aim["dir"]
-    hid_move(step, tilt)
-    aim["x"] += step
-    if abs(aim["x"]) >= 400 and aim["x"] * aim["dir"] > 0:
-        aim["dir"] *= -1
-        if not aim["sign"]: hid_move(0, 20 if aim["row"] < 3 else -20)
-        aim["row"] = (aim["row"] + 1) % 6
-        aim["sign"] = False
-    return "scope: scan for target", False
+    hunt["seen"] = None
+    if now < hunt["wait"]: return "scope: checking animals", False
+    view, scale = scope_view(hsv)
+    mode = hunt["mode"]
+    if mode == "probe":
+        # Nudge the aim and see how far the picture moves: works at any sensitivity.
+        hunt.update(still=view, mode="measure", wait=now + 0.12)
+        hid_move(hunt["probe"], 0)
+    elif mode == "measure":
+        window = cv2.createHanningWindow((scope_side, scope_side), cv2.CV_32F)
+        (dx, _), sure = cv2.phaseCorrelate(np.float32(hunt["still"]), np.float32(view), window)
+        moved = abs(dx) * scale
+        if moved > 6 and sure > 0.05:
+            hunt.update(gain=moved / hunt["probe"], pos=[moved, 0.0], mode="point")
+        elif hunt["probe"] < 200:
+            hunt.update(probe=hunt["probe"] * 2, mode="probe")
+        else:
+            hunt.update(gain=1.0, mode="point")
+    elif mode == "point":
+        x = look_points[hunt["look"] % len(look_points)] * scope_side * scale
+        y = 0.0
+        sign = max_range_height(hsv)
+        if sign is not None:
+            goal = sign_heights[hunt["look"] // len(look_points) % len(sign_heights)]
+            hunt["pos"][1] = 0.0
+            y = float(np.clip((sign - goal) * hsv.shape[0], -200, 200))
+        scope_move(x - hunt["pos"][0], y - hunt["pos"][1])
+        hunt.update(look=hunt["look"] + 1, mode="look", wait=now + 0.09)
+    elif mode == "look":
+        hunt.update(still=view, mode="spot", wait=now + 0.10)
+    elif mode == "spot":
+        x, y = hunt["pos"]
+        found = moving_animals(hunt["still"], view, scale)
+        hunt.update(targets=[(x + a, y + b) for a, b in found], mode="visit")
+    if hunt["mode"] == "visit":
+        if not hunt["targets"]:
+            hunt["mode"] = "point"
+        else:
+            x, y = hunt["targets"].pop(0)
+            scope_move(x - hunt["pos"][0], y - hunt["pos"][1])
+            hunt["wait"] = now + 0.08
+    return "scope: checking animals", False
 
 def farm_worker():
     last_click_t = 0.0
@@ -599,7 +658,7 @@ def farm_worker():
             with state_lock: state["farm_phase"] = "waiting: Roblox not open"
             time.sleep(0.4); continue
         shot, ox, oy = grab_frame()
-        if shot is None: time.sleep(0.15); continue
+        if shot is None: time.sleep(0.008); continue
         hsv = cv2.cvtColor(shot, cv2.COLOR_BGR2HSV)
         h, w = hsv.shape[:2]
         with state_lock:
@@ -625,12 +684,12 @@ def farm_worker():
             if click_at((w//2, h//2), "continue"): need_equip, paw_t = True, 0.0
             time.sleep(0.15); continue
         if cfg["sub_shoot"] and scope_active(hsv):
-            phase, fired = scope_step(hsv, cfg["rarities"])
+            phase, fired = scope_step(hsv, cfg["rarities"], now)
             with state_lock:
                 state["farm_phase"] = phase
                 state["clicks"] += fired
             if fired: last_click_t = now
-            time.sleep(1.0 if fired else 0.03); continue
+            time.sleep(0.6 if fired else 0.005); continue
         equip = find_equip_best(hsv)
         if need_equip and equip and cfg["sub_equip"]:
             if click_at(equip, "equip"): need_equip = False
