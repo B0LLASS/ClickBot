@@ -232,13 +232,14 @@ class CircleCoach:
                 with open(self.path, "w", encoding="utf-8") as f: json.dump(self.data, f)
             except OSError: pass
 
-    def text(self, t):
-        d = self.data
-        out = f"reached {d['caught']}  missed {d['missed']}  spots learned {len(d['spots'])}"
+    def stats(self, t):
+        """Reached, missed, usual time between two circles, time to the next one."""
+        d, every, after = self.data, "-", "-"
         if len(d["gaps"]) >= 3:
             gap = float(np.median(d["gaps"]))
-            out = f"one every ~{gap:.1f}s" + (f", next in ~{max(0.0, self.last_seen + gap - t):.0f}s" if self.last_seen else "") + "\n" + out
-        return out
+            every = f"{gap:.1f}s"
+            if self.last_seen is not None: after = f"{max(0.0, self.last_seen + gap - t):.0f}s"
+        return str(d["caught"]), str(d["missed"]), every, after
 
 def modal_open(hsv):
     h, w = hsv.shape[:2]
@@ -703,7 +704,6 @@ state = {
     "farm_phase": "idle",
     "clicks":     0,
     "detected":   False,
-    "circle_text": "",
     "error":      "",
 }
 state_lock = threading.Lock()
@@ -822,7 +822,6 @@ def hover_worker():
         spot = coach.step(now, found, ((cx - ox) / h, (cy - oy) / h), w / h)
         with state_lock:
             state["detected"] = spot is not None
-            state["circle_text"] = coach.text(now)
         if spot:
             hit = int(spot[0] * h) + ox, int(spot[1] * h) + oy
             if abs(cx - hit[0]) > 25 or abs(cy - hit[1]) > 25:
@@ -1339,184 +1338,245 @@ def farm_worker():
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
-# macOS Big-Sur palette
-BG        = "#1c1c1e"
-CARD      = "#2c2c2e"
-PILL      = "#3a3a3c"
-ACCENT    = "#0a84ff"
-ON_GREEN  = "#30d158"
-WARN      = "#ff9f0a"
-DANGER    = "#ff453a"
-MUTED     = "#8e8e93"
-TEXT      = "#f2f2f7"
+# Dark navy and purple
+BG        = "#0d0d1a"
+SIDE      = "#121225"
+CARD      = "#17172c"
+PILL      = "#24243f"
+EDGE      = "#2a2a4a"
+ACCENT    = "#7c5cff"
+HOVER     = "#6a49f2"
+STOP      = "#d9485f"
+ON_GREEN  = "#3ddc84"
+WARN      = "#ffb454"
+DANGER    = "#ff6b81"
+MUTED     = "#9a9abd"
+TEXT      = "#f3f2ff"
 UI_FONT   = "Segoe UI"
-MONO_FONT = "Consolas"
+ICON_FONT = "Segoe MDL2 Assets"
 
 def F(size, weight="normal"):
     return (UI_FONT, size, weight) if weight != "normal" else (UI_FONT, size)
 
 class App(ctk.CTk):
+    pages = (("Farm", "\uE768"), ("2x Circle", "\uE815"), ("Keys", "\uE765"))
+    steps = (("sub_walk", "Walk to orange strip"), ("sub_shoot", "Shoot rarities in scope"),
+             ("sub_continue", "Click to continue"), ("sub_paw", "Open pet menu"),
+             ("sub_equip", "Equip best"), ("sub_sell", "Sell when SELL? pops up"),
+             ("ignore_focus", "Run in the background"))
+
     def __init__(self):
         super().__init__()
         self.title("Cheating Chuds")
-        self.geometry("400x640+40+40")
+        self.geometry("800x420" + self._saved_spot())
+        self.minsize(740, 400)
         self.attributes("-topmost", True)
         self.configure(fg_color=BG)
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
 
-        # title bar: traffic lights + name + status pill
-        header = ctk.CTkFrame(self, fg_color=BG, corner_radius=0, height=38)
-        header.pack(fill="x", padx=12, pady=(10, 4))
-        ctk.CTkLabel(header, text="Cheating Chuds",
-                     font=F(14, "bold"), text_color=TEXT).pack(side="left", padx=4)
-        self.status_pill = ctk.CTkLabel(header, text="  idle  ",
-                                        fg_color=PILL, corner_radius=12,
-                                        text_color=TEXT, font=F(11, "bold"))
+        side = ctk.CTkFrame(self, fg_color=SIDE, corner_radius=0, width=150)
+        side.grid(row=0, column=0, sticky="ns")
+        side.pack_propagate(False)
+        ctk.CTkLabel(side, text="Cheating Chuds", font=F(16, "bold"), text_color=TEXT
+                     ).pack(anchor="w", padx=16, pady=(18, 16))
+        self.nav_rows = {}
+        for name, icon in self.pages:
+            self.nav_rows[name] = self._side_row(side, icon, name, lambda n=name: self.show(n))
+        for icon, text, cmd in (("\uE72C", "Reload", self.hard_reload), ("\uE722", "Snap", self.save_snap)):
+            self._side_row(side, icon, text, cmd, side="bottom", pady=(2, 12 if text == "Reload" else 2))
+
+        main = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        main.grid(row=0, column=1, sticky="nsew", padx=18, pady=(14, 12))
+        main.grid_columnconfigure(0, weight=1)
+        main.grid_rowconfigure(1, weight=1)
+        top = ctk.CTkFrame(main, fg_color=BG)
+        top.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        self.page_title = ctk.CTkLabel(top, text="", font=F(20, "bold"), text_color=TEXT)
+        self.page_title.pack(side="left")
+        self.status_pill = ctk.CTkLabel(top, text="idle", fg_color=PILL, corner_radius=12, height=26,
+                                        text_color=TEXT, font=F(12, "bold"))
         self.status_pill.pack(side="right")
+        self.frames = {}
+        for name, _ in self.pages:
+            self.frames[name] = ctk.CTkFrame(main, fg_color=BG)
+            self.frames[name].grid(row=1, column=0, sticky="nsew")
+        self._build_farm(self.frames["Farm"])
+        self._build_circle(self.frames["2x Circle"])
+        self._build_keys(self.frames["Keys"])
+        self.error_lbl = ctk.CTkLabel(main, text="", text_color=DANGER, font=F(12), anchor="w", height=16)
+        self.error_lbl.grid(row=2, column=0, sticky="ew")
 
-        # segmented control
-        self.tabs = ctk.CTkTabview(self,
-            fg_color=BG, border_color=BG,
-            segmented_button_fg_color=CARD,
-            segmented_button_selected_color=ACCENT,
-            segmented_button_selected_hover_color=ACCENT,
-            segmented_button_unselected_color=CARD,
-            segmented_button_unselected_hover_color=PILL,
-            text_color=TEXT, corner_radius=14)
-        self.tabs.pack(fill="both", expand=True, padx=12, pady=(2, 8))
-        self.tabs.add("Main"); self.tabs.add("Farm"); self.tabs.add("Keys")
-        self._build_main(self.tabs.tab("Main"))
-        self._build_farm(self.tabs.tab("Farm"))
-        self._build_keys(self.tabs.tab("Keys"))
-
-        footer = ctk.CTkFrame(self, fg_color=BG, height=40)
-        footer.pack(fill="x", padx=12, pady=(0, 10))
-        self._icon_btn(footer, "Snap",   self.save_snap).pack(side="left")
-        self._icon_btn(footer, "Reload", self.hard_reload).pack(side="left", padx=6)
-        self.error_lbl = ctk.CTkLabel(footer, text="", text_color=DANGER, font=F(11),
-                                      wraplength=180, justify="left")
-        self.error_lbl.pack(side="left", padx=4)
-
+        self.hidden = False
+        self.show("Farm")
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(120, self.tick)
 
-    # small pill button helper
-    def _icon_btn(self, parent, text, cmd, accent=False):
-        return ctk.CTkButton(parent, text=text, command=cmd,
-            fg_color=ACCENT if accent else PILL,
-            hover_color=ACCENT if accent else "#48484a",
-            text_color=TEXT, corner_radius=10, height=28, width=86,
-            font=F(11, "bold"))
+    def _saved_spot(self):
+        """Where the window was last time, when that is still on a screen."""
+        spot = cfg.get("window")
+        if isinstance(spot, list) and len(spot) == 2 and all(isinstance(v, int) for v in spot):
+            left, top, wide, high = [user32.GetSystemMetrics(k) for k in (76, 77, 78, 79)]
+            if left <= spot[0] < left + wide - 200 and top <= spot[1] < top + high - 100:
+                return f"+{spot[0]}+{spot[1]}"
+        return "+40+40"
 
-    def _section(self, parent, title):
-        ctk.CTkLabel(parent, text=title.upper(),
-                     font=F(10, "bold"), text_color=MUTED
-                     ).pack(anchor="w", padx=10, pady=(10, 4))
-        card = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=14)
-        card.pack(fill="x", padx=4, pady=(0, 6))
+    def show(self, page):
+        self.frames[page].tkraise()
+        self.page_title.configure(text=page)
+        for name, parts in self.nav_rows.items():
+            for part in parts: part.configure(fg_color=ACCENT if name == page else "transparent")
+
+    # ---- pieces ----
+    def _side_row(self, parent, icon, text, cmd, **pack):
+        row = ctk.CTkFrame(parent, fg_color="transparent", corner_radius=10, height=38, cursor="hand2")
+        row.pack(**{"fill": "x", "padx": 10, "pady": 2, **pack})
+        row.pack_propagate(False)
+        mark = ctk.CTkLabel(row, text=icon, font=(ICON_FONT, 14), text_color=TEXT, width=20)
+        mark.pack(side="left", padx=(12, 10))
+        label = ctk.CTkLabel(row, text=text, font=F(13), text_color=TEXT)
+        label.pack(side="left")
+        for part in (row, mark, label): part.bind("<Button-1>", lambda e: cmd())
+        return (row,)
+
+    def _card(self, parent, title, **grid):
+        card = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=14, border_width=1, border_color=EDGE)
+        card.grid(**{"sticky": "nsew", **grid})
+        head = ctk.CTkFrame(card, fg_color="transparent")
+        head.pack(fill="x", padx=14, pady=(10, 6))
+        ctk.CTkLabel(head, text=title, font=F(14, "bold"), text_color=TEXT, height=20).pack(side="left")
         return card
 
-    def _big_toggle(self, parent, cmd):
-        return ctk.CTkButton(parent, text="OFF", command=cmd,
-            fg_color=PILL, hover_color="#48484a",
-            text_color=TEXT, corner_radius=12, height=52,
-            font=F(17, "bold"))
+    def _button(self, parent, text, cmd, accent=False, **size):
+        return ctk.CTkButton(parent, text=text, command=cmd, fg_color=ACCENT if accent else PILL,
+                             hover_color=HOVER if accent else EDGE, text_color=TEXT,
+                             **{"corner_radius": 10, "height": 30, "width": 84, "font": F(12, "bold"), **size})
 
-    def _build_main(self, root):
-        card = self._section(root, "2× Purple Hover")
-        self.hover_btn = self._big_toggle(card, self.btn_hover)
-        self.hover_btn.pack(fill="x", padx=12, pady=12)
-        self.hover_state = ctk.CTkLabel(card, text="waiting",
-                                        text_color=MUTED, font=F(11))
-        self.hover_state.pack(pady=(0, 12))
+    # ---- pages ----
+    def _build_farm(self, page):
+        page.grid_columnconfigure((0, 1), weight=1, uniform="half")
+        page.grid_rowconfigure(2, weight=1)
+        card = ctk.CTkFrame(page, fg_color=CARD, corner_radius=14, border_width=1, border_color=EDGE)
+        card.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self.farm_btn = self._button(card, "Start", toggle_farm, accent=True, height=44, width=190, font=F(16, "bold"))
+        self.farm_btn.pack(side="left", padx=12, pady=12)
+        words = ctk.CTkFrame(card, fg_color="transparent")
+        words.pack(side="left", fill="x", expand=True, padx=(4, 12))
+        ctk.CTkLabel(words, text="Doing now", font=F(11), text_color=MUTED, height=16).pack(anchor="w")
+        self.farm_phase_lbl = ctk.CTkLabel(words, text="idle", font=F(14, "bold"), text_color=TEXT, height=22)
+        self.farm_phase_lbl.pack(anchor="w")
 
-    def _build_farm(self, tab):
-        root = self.farm_scroll = ctk.CTkScrollableFrame(tab, fg_color=BG, scrollbar_button_color=PILL)
-        root.pack(fill="both", expand=True)
-        card = self._section(root, "Auto Farm")
-        self.farm_btn = self._big_toggle(card, self.btn_farm)
-        self.farm_btn.pack(fill="x", padx=12, pady=(12, 8))
-        self.farm_phase_lbl = ctk.CTkLabel(card, text="idle",
-            fg_color=PILL, corner_radius=10, height=28,
-            text_color=ACCENT, font=F(12, "bold"))
-        self.farm_phase_lbl.pack(fill="x", padx=12, pady=(0, 12))
+        self.chips, self.drops, self.panels, self.open_drop = {}, {}, {}, None
+        for column, (title, names, key) in enumerate((("Rarities", RARITY_SHAPES, "rarities"),
+                                                      ("Worlds", WORLD_SHAPES, "worlds"))):
+            box = ctk.CTkFrame(page, fg_color="transparent")
+            box.grid(row=1, column=column, sticky="ew", padx=((0, 6), (6, 0))[column], pady=10)
+            box.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(box, text=title, font=F(12, "bold"), text_color=MUTED, height=18
+                         ).grid(row=0, column=0, sticky="w", padx=4, pady=(0, 3))
+            self.drops[key] = self._button(box, "", lambda k=key: self._drop(k), anchor="w", height=34,
+                                           width=60, font=F(12), border_width=1, border_color=EDGE)
+            self.drops[key].grid(row=1, column=0, sticky="ew")
+            panel = self.panels[key] = ctk.CTkFrame(page, fg_color=CARD, corner_radius=14,
+                                                    border_width=1, border_color=ACCENT)
+            panel.grid_columnconfigure(tuple(range(5)), weight=1, uniform="chip")
+            for i, name in enumerate(names):
+                chip = self._button(panel, name, lambda k=key, n=name: self._flip(k, n), width=50, font=F(12),
+                                    corner_radius=6)
+                chip.grid(row=i // 5, column=i % 5, sticky="ew", padx=(12 if i % 5 == 0 else 3, 12 if i % 5 == 4 else 3),
+                          pady=(12 if i < 5 else 3, 3))
+                self.chips[key, name] = chip
+                self._paint(key, name)
+        self._drop(None)
+        self.bind("<Button-1>", self._click_away, add="+")
 
-        box = self._section(root, "Sub-features")
-        self.ignore_focus_var = ctk.BooleanVar(value=cfg.get("ignore_focus", False))
-        ctk.CTkCheckBox(box, text="Run when Roblox not focused (debug)",
-            variable=self.ignore_focus_var, text_color=TEXT, font=F(11),
-            fg_color=ACCENT, hover_color=ACCENT,
-            command=lambda: self._save_sub("ignore_focus", self.ignore_focus_var.get())
-            ).pack(anchor="w", padx=14, pady=(10, 4))
-        self.sub_vars = {}
-        for key, label in [("sub_walk","Walk to orange strip"),
-                           ("sub_shoot","Shoot rarities in scope"),
-                           ("sub_continue","Click to Continue / Skip"),
-                           ("sub_paw","Click paw button"),
-                           ("sub_equip","Click Equip Best"),
-                           ("sub_sell","Sell when SELL? pops up")]:
-            v = ctk.BooleanVar(value=cfg[key])
-            self.sub_vars[key] = v
-            ctk.CTkCheckBox(box, text=label, variable=v,
-                text_color=TEXT, font=F(11),
-                fg_color=ACCENT, hover_color=ACCENT,
-                command=lambda k=key, vv=v: self._save_sub(k, vv.get())
-                ).pack(anchor="w", padx=14, pady=2)
-        ctk.CTkLabel(box, text="", height=4).pack()
+        card = self._card(page, "Steps", row=2, column=0, columnspan=2)
+        box = ctk.CTkFrame(card, fg_color="transparent")
+        box.pack(fill="x", padx=14)
+        box.grid_columnconfigure((0, 1), weight=1, uniform="half")
+        for i, (key, label) in enumerate(self.steps):
+            on = ctk.BooleanVar(value=cfg[key])
+            ctk.CTkSwitch(box, text=label, variable=on, font=F(12), text_color=TEXT, progress_color=ACCENT,
+                          fg_color=PILL, button_color=TEXT, button_hover_color=TEXT, height=24,
+                          command=lambda k=key, v=on: self._save(k, v.get())
+                          ).grid(row=i % 4, column=i // 4, sticky="w", pady=3)
 
-        self.rare_vars = self._tick_list(root, "Target rarities", RARITY_SHAPES, "rarities")
-        self.world_vars = self._tick_list(root, "Worlds (none ticked = best one)", WORLD_SHAPES, "worlds")
+    def _drop(self, key):
+        """Open this list, or close it when it is open already."""
+        self.open_drop = None if key == self.open_drop else key
+        for name, panel in self.panels.items():
+            if name == self.open_drop:
+                panel.grid(row=2, column=0, columnspan=2, sticky="nsew")
+                panel.tkraise()
+            else: panel.grid_forget()
+        for name, button in self.drops.items():
+            picked = ", ".join(cfg[name]) or ("best one" if name == "worlds" else "none, pick one")
+            if len(picked) > 34: picked = f"{len(cfg[name])} picked"
+            button.configure(text=("\u25B4  " if name == self.open_drop else "\u25BE  ") + picked)
 
-    def _tick_list(self, root, title, names, key):
-        box = ctk.CTkFrame(self._section(root, title), fg_color=CARD)
-        box.pack(fill="x", padx=8, pady=8)
-        box.grid_columnconfigure((0, 1), weight=1)
-        ticks = {n: ctk.BooleanVar(value=(n in cfg[key])) for n in names}
-        for i, name in enumerate(names):
-            ctk.CTkCheckBox(box, text=name, variable=ticks[name],
-                text_color=TEXT, font=F(11),
-                fg_color=ACCENT, hover_color=ACCENT,
-                command=lambda: self._save_sub(key, [n for n, v in ticks.items() if v.get()])
-                ).grid(row=i//2, column=i%2, sticky="w", padx=8, pady=3)
-        return ticks
+    def _click_away(self, event):
+        if self.open_drop is None: return
+        inside = [str(self.panels[self.open_drop])] + [str(b) for b in self.drops.values()]
+        if not str(event.widget).startswith(tuple(inside)): self._drop(None)
 
-    def _build_keys(self, root):
-        ctk.CTkLabel(root, text="Click Rebind, then press any key or mouse button.",
-                     text_color=MUTED, font=F(11)).pack(pady=(14, 8))
+    def _flip(self, key, name):
+        names = RARITY_SHAPES if key == "rarities" else WORLD_SHAPES
+        self._save(key, [n for n in names if (n in cfg[key]) != (n == name)])
+        self._paint(key, name)
+        still, self.open_drop = self.open_drop, None
+        self._drop(still)
+
+    def _paint(self, key, name):
+        on = name in cfg[key]
+        self.chips[key, name].configure(fg_color=ACCENT if on else PILL, hover_color=HOVER if on else EDGE)
+
+    def _build_circle(self, page):
+        page.grid_columnconfigure(0, weight=1)
+        card = self._card(page, "Follow the purple 2x circle", row=0, column=0)
+        self.hover_btn = self._button(card, "Start", toggle_hover, accent=True, height=48, font=F(16, "bold"))
+        self.hover_btn.pack(fill="x", padx=14, pady=(4, 10))
+        self.hover_state = ctk.CTkLabel(card, text="off", font=F(14, "bold"), text_color=MUTED)
+        self.hover_state.pack(anchor="w", padx=16, pady=(0, 12))
+        row = ctk.CTkFrame(page, fg_color=BG)
+        row.grid(row=1, column=0, sticky="ew", pady=(12, 0))
+        row.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="stat")
+        self.stats = []
+        for i, name in enumerate(("Reached", "Missed", "One every", "Next in")):
+            box = ctk.CTkFrame(row, fg_color=CARD, corner_radius=14, border_width=1, border_color=EDGE)
+            box.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 6, 0 if i == 3 else 6))
+            ctk.CTkLabel(box, text=name, font=F(11), text_color=MUTED).pack(anchor="w", padx=14, pady=(8, 0))
+            self.stats.append(ctk.CTkLabel(box, text="-", font=F(20, "bold"), text_color=TEXT))
+            self.stats[-1].pack(anchor="w", padx=14, pady=(0, 10))
+        ctk.CTkLabel(page, text="Your auto clicker does the clicking.", font=F(12), text_color=MUTED
+                     ).grid(row=2, column=0, sticky="w", padx=4, pady=(10, 0))
+
+    def _build_keys(self, page):
+        page.grid_columnconfigure(0, weight=1)
         self.key_labels = {}
-        for feat, label in [("hover_key", "2× Purple Hover"),
-                            ("farm_key",  "Auto Farm")]:
-            row = ctk.CTkFrame(root, fg_color=CARD, corner_radius=12)
-            row.pack(fill="x", padx=4, pady=6)
-            row.grid_columnconfigure(0, weight=1)
-            ctk.CTkLabel(row, text=label, text_color=TEXT,
-                         font=F(12, "bold")).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 4))
-            lbl = ctk.CTkLabel(row, text=cfg[feat] or "—",
-                               fg_color=PILL, corner_radius=8, width=84, height=24,
-                               text_color=TEXT, font=(MONO_FONT, 11))
-            lbl.grid(row=0, column=1, columnspan=2, sticky="e", padx=12, pady=(12, 4))
-            self.key_labels[feat] = lbl
-            self._icon_btn(row, "Rebind", lambda f=feat: self.start_rebind(f), accent=True
-                ).grid(row=1, column=2, padx=(4, 12), pady=(4, 12))
-            self._icon_btn(row, "Clear",  lambda f=feat: self.clear_key(f)
-                ).grid(row=1, column=1, pady=(4, 12))
-        self.rebind_lbl = ctk.CTkLabel(root, text="", text_color=WARN, font=F(11))
-        self.rebind_lbl.pack(pady=10)
+        for i, (feat, label) in enumerate((("farm_key", "Auto Farm on / off"), ("hover_key", "2x circle on / off"))):
+            card = ctk.CTkFrame(page, fg_color=CARD, corner_radius=14, border_width=1, border_color=EDGE)
+            card.grid(row=i, column=0, sticky="ew", pady=(0, 10))
+            ctk.CTkLabel(card, text=label, text_color=TEXT, font=F(14, "bold")).pack(side="left", padx=16, pady=16)
+            self._button(card, "Clear", lambda f=feat: self.clear_key(f)).pack(side="right", padx=(6, 14))
+            self._button(card, "Change", lambda f=feat: self.start_rebind(f), accent=True).pack(side="right", padx=6)
+            self.key_labels[feat] = ctk.CTkLabel(card, text=cfg[feat] or "none", fg_color=PILL, corner_radius=8,
+                                                 width=90, height=30, text_color=TEXT, font=F(12, "bold"))
+            self.key_labels[feat].pack(side="right", padx=6)
+        self.rebind_lbl = ctk.CTkLabel(page, text="Press Change, then any key or mouse button.",
+                                       text_color=MUTED, font=F(12))
+        self.rebind_lbl.grid(row=2, column=0, sticky="w", padx=4)
 
     # ---- actions ----
-    def btn_hover(self):
-        toggle_hover()
-    def btn_farm(self):
-        toggle_farm()
-    def _save_sub(self, key, val):
+    def _save(self, key, val):
         cfg[key] = val; save_cfg(cfg)
     def clear_key(self, feat):
         cfg[feat] = ""; save_cfg(cfg); rebuild_hotkeys()
-        self.key_labels[feat].configure(text="—")
+        self.key_labels[feat].configure(text="none")
     def start_rebind(self, feat):
         with _listener_lock:
             if _hotkey_mode["rebinding"]: return    # already waiting
             _hotkey_mode["rebinding"] = True
-        self.rebind_lbl.configure(text=f"press any key or mouse button for {feat}...")
+        self.rebind_lbl.configure(text="Press any key or mouse button now...")
         listeners = {}
         done = {"v": False}
         def finish(s):
@@ -1526,7 +1586,7 @@ class App(ctk.CTk):
                 _hotkey_mode["rebinding"] = False
             cfg[feat] = s; save_cfg(cfg); rebuild_hotkeys()
             self.key_labels[feat].configure(text=s)
-            self.rebind_lbl.configure(text=f"bound to {feat}: {s}")
+            self.rebind_lbl.configure(text=f"Saved: {s}")
             for l in listeners.values():
                 try: l.stop()
                 except Exception: pass
@@ -1561,6 +1621,7 @@ class App(ctk.CTk):
     def on_close(self):
         stop_flag.set()
         _hold_w(False)
+        if self.state() == "normal": self._save("window", [self.winfo_x(), self.winfo_y()])
         self.destroy()
 
     def tick(self):
@@ -1569,32 +1630,24 @@ class App(ctk.CTk):
             foc = state["focused"]; det = state["detected"]
             ph = state["farm_phase"]
             clks = state["clicks"]; err = state["error"]
-            circles = state["circle_text"]
-        self.hover_btn.configure(
-            text="ON" if hov else "OFF",
-            fg_color="#16a34a" if hov else PILL)
-        self.farm_btn.configure(
-            text="ON" if farm else "OFF",
-            fg_color="#16a34a" if farm else PILL)
-        if hov:
-            if not foc:
-                self.hover_state.configure(text="can't find Roblox, open the game", text_color="#888")
-            elif det:
-                self.hover_state.configure(text="hovering purple button\n" + circles, text_color="#39d353")
-            else:
-                self.hover_state.configure(text="armed, scanning\n" + circles, text_color="#2aa0ff")
-        else:
-            self.hover_state.configure(text="off", text_color="#777")
-        color = "#39d353" if any(w in ph for w in ("walk","equip","paw","continue","shoot")) \
-                else "#f0a030" if "search" in ph or "scan" in ph \
-                else "#ff5555" if "no roblox" in ph \
-                else "#2aa0ff"
-        self.farm_phase_lbl.configure(text=f"{ph}   ({clks} clicks)", text_color=color)
+        for btn, on in ((self.farm_btn, farm), (self.hover_btn, hov)):
+            btn.configure(text="Stop" if on else "Start", fg_color=STOP if on else ACCENT,
+                          hover_color="#c23b51" if on else HOVER)
+        self.farm_phase_lbl.configure(text=ph, text_color=TEXT if farm else MUTED)
+        if not hov: text, color = "off", MUTED
+        elif not foc: text, color = "can't find Roblox, open the game", WARN
+        elif det: text, color = "on the circle", ON_GREEN
+        else: text, color = "watching for the next one", TEXT
+        self.hover_state.configure(text=text, text_color=color)
+        for label, value in zip(self.stats, coach.stats(time.time())): label.configure(text=value)
         self.error_lbl.configure(text=err)
         running = hov or farm
-        self.status_pill.configure(
-            text="running" if running else "idle",
-            fg_color="#16a34a" if running else "#2a2a33")
+        self.status_pill.configure(text=f"running, {clks} clicks" if running else "idle",
+                                   fg_color=ACCENT if running else PILL)
+        if running != self.hidden:
+            # The window stays on top of the game, so keep it out of the bot's own pictures while it runs.
+            self.hidden = running
+            user32.SetWindowDisplayAffinity(user32.GetParent(self.winfo_id()), 0x11 if running else 0)
         self.after(120, self.tick)
 
 def keep_running(worker):
