@@ -245,6 +245,7 @@ def _word(name):
 
 word_shapes = {
     "SELL?": "AAyCAIAAPj/3AcA+fz/3AcB//z/nAcBn4DgHAcBj8DgHAcAjeDyHAcAHfj/HAcAeH7/HAcAcB7+HAcAMQ7gHAcAA47gHAcAA/7/nAcAAfz/3+f8APj/3/f8AAASBIEgA",
+    "LEAVE": "wH+BDAz/4H+DnAz/4H+DjA3/4H+Dzh3/4GAHzh3A4HAHxhnA4H8H5zn84H8O5zn84H8OYzH84H4P83H84GAf8/HA4GAf8eHA4H+cOeH//3+YOeH//3+4GMH//3+YGMD/",
     "YES": "IAAAAAAAcA8//4fw+A8//w/8fD8//x/8fH48ABw4Png8AB4AH3g+AB8AD/A/+A/4B+A//Af8B8A//AB+A8A+AAAfA8A8ABwfA8A//z8+A8A//5/8A8A//w/8AYAHnwIA",
 }
 
@@ -266,8 +267,8 @@ def reads(hsv, name, cx, cy, bw, bh, angle):
     if shape.std() == 0: return 0.0, shape
     return float(np.corrcoef(shape.ravel(), _word(name).ravel())[0, 1]), shape
 
-def find_sell_button(hsv):
-    """The big tilted red SELL? popup. Reads the word: other red buttons look alike."""
+def find_red_button(hsv, name, wide):
+    """A red button with this exact word on it: other red buttons look alike."""
     h, w = hsv.shape[:2]
     red = ((hsv[..., 0] <= 8) | (hsv[..., 0] >= 172)) & (hsv[..., 1] > 120) & (hsv[..., 2] > 150)
     cnts, _ = cv2.findContours(red.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -275,10 +276,16 @@ def find_sell_button(hsv):
         (cx, cy), (a, b), angle = cv2.minAreaRect(c)
         if a < b: a, b, angle = b, a, angle - 90
         if angle < -45: angle += 180
-        if not (w*0.05 < a < w*0.25 and 2 < a/b < 4.5 and abs(angle) < 30): continue
+        if not (w*0.05 < a < w*wide and 2 < a/b < 4.5 and abs(angle) < 30): continue
         if cv2.contourArea(cv2.convexHull(c)) < 0.85 * a * b: continue
-        if reads(hsv, "SELL?", cx, cy, a, b, angle)[0] > 0.6: return int(cx), int(cy)
+        if reads(hsv, name, cx, cy, a, b, angle)[0] > 0.6: return int(cx), int(cy)
     return None
+
+def find_sell_button(hsv): return find_red_button(hsv, "SELL?", 0.25)
+
+def find_leave_button(hsv):
+    """Shows while standing in the training area."""
+    return find_red_button(hsv, "LEAVE", 0.35)
 
 def find_yes_button(hsv):
     """The green YES tile. Its text splits the green into a strip above and one below."""
@@ -958,6 +965,13 @@ def farm_worker():
                 state["clicks"] += fired
             if fired: last_click_t = caught_t = now
             time.sleep(0.6 if fired else 0.005); continue
+        leave = find_leave_button(hsv)
+        if leave:
+            if click_at(leave, "leaving training area"):
+                time.sleep(0.8)
+                turn_camera(nav["off"] or 1, 0.4)    # face away, or W walks straight back in
+                nav.update(seen=0.0, turns=0, near=False)
+            time.sleep(0.1); continue
         equip = find_equip_best(hsv)
         if need_equip and equip and cfg["sub_equip"]:
             if click_at(equip, "equip"): need_equip = False
