@@ -294,6 +294,54 @@ def find_equip_best(hsv):
             return (x + bw//2, y + bh//2)
     return None
 
+def find_sell_all(hsv):
+    """("all" or "sure", place) of the button in the Sell Animals window, or None. Only by its words."""
+    h, w = hsv.shape[:2]
+    for name, word, low, high in (("sure", "SURE", 13, 32), ("all", "SELLALL", 36, 66)):
+        pill = cv2.inRange(hsv, np.array([low, 110, 150]), np.array([high, 255, 255]))
+        for c in cv2.findContours(pill, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+            x, y, bw, bh = cv2.boundingRect(c)
+            if not (w*0.05 < bw < w*0.4 and 2.5 < bw/bh < 7 and cv2.contourArea(c) > 0.6 * bw * bh): continue
+            text = "".join(p[0] for p in read_text(hsv, (x/w, y/h, (x+bw)/w, (y+bh)/h), (0.2 * bh/h, 0.75 * bh/h), GLYPHS[:26]))
+            if alike(text[:len(word)], word) > 0.7: return name, (x + bw//2, y + bh//2)
+    return None
+
+def find_window_close(hsv):
+    """The orange X tile at the right end of a red window title."""
+    h, w = hsv.shape[:2]
+    tile = cv2.inRange(hsv, np.array([4, 150, 200]), np.array([22, 255, 255]))
+    for c in cv2.findContours(tile, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, bw, bh = cv2.boundingRect(c)
+        if not (h*0.03 < bh < h*0.11 and 0.8 < bw/bh < 1.25 and cv2.contourArea(c) > 0.8 * bw * bh): continue
+        inner, title = hsv[y:y+bh, x:x+bw], hsv[y:y+bh, max(0, x - 3*bw):max(1, x - bw//3)]
+        white = ((inner[..., 1] < 60) & (inner[..., 2] > 220)).mean()
+        red = (((title[..., 0] <= 6) | (title[..., 0] >= 174)) & (title[..., 1] > 120) & (title[..., 2] > 150)).mean()
+        if 0.08 < white < 0.45 and red > 0.6: return x + bw//2, y + bh//2
+    return None
+
+def find_sell_sign(hsv):
+    """The floating SELL above the stand: its middle and letter height in parts of the view, or None."""
+    h, w = hsv.shape[:2]
+    red = (((hsv[..., 0] <= 6) | (hsv[..., 0] >= 174)) & (hsv[..., 1] > 85) & (hsv[..., 1] < 190) & (hsv[..., 2] > 175)).astype(np.uint8)
+    n, labels, stats, mids = cv2.connectedComponentsWithStats(red, connectivity=4)
+    parts = [i for i in range(1, n) if 0.01*h < stats[i][3] < 0.12*h and 0.35 < stats[i][2]/stats[i][3] < 1.2
+             and 0.25 < stats[i][4]/(stats[i][2]*stats[i][3]) < 0.85]
+    best, best_score = None, 0.5
+    keep = [GLYPHS.index(a) for a in "SEL"]
+    for i in parts:                              # start from the S and collect what follows it
+        x, y, bw, bh, _ = stats[i]
+        row = sorted((j for j in parts if x - 1 <= stats[j][0] < x + 4.2*bh and abs(mids[j][1] - mids[i][1]) < 0.4*bh
+                      and 0.7 < stats[j][3]/bh < 1.4), key=lambda j: stats[j][0])
+        if len(row) != 4 or row[0] != i: continue
+        score = 0
+        for j, k in zip(row, (0, 1, 2, 2)):
+            x2, y2, w2, h2, _ = stats[j]
+            a = (cv2.resize((labels[y2:y2+h2, x2:x2+w2] == j).astype(np.uint8)*255, (16, 24), interpolation=cv2.INTER_AREA) > 127).astype(np.float32).ravel()
+            score += float(glyph_shapes[keep[k]] @ ((a - a.mean()) / max(1e-3, a.std()))) / 384 / 4
+        if score > best_score:
+            best, best_score = (float((mids[row[0]][0] + mids[row[3]][0]) / 2 / w), float(mids[i][1] / h), bh / h), score
+    return best
+
 def find_menu_close(hsv):
     # Red ">" tab on the left edge of the pet menu. SELL buttons are further right.
     h, w = hsv.shape[:2]
@@ -345,7 +393,7 @@ def find_red_button(hsv, name, wide):
         (cx, cy), (a, b), angle = cv2.minAreaRect(c)
         if a < b: a, b, angle = b, a, angle - 90
         if angle < -45: angle += 180
-        if not (w*0.05 < a < w*wide and 2 < a/b < 4.5 and abs(angle) < 30): continue
+        if not (w*0.05 < a < w*wide and 2*b < a < 4.5*b and abs(angle) < 30): continue
         if cv2.contourArea(cv2.convexHull(c)) < 0.85 * a * b: continue
         if reads(hsv, name, cx, cy, a, b, angle)[0] > 0.6: return int(cx), int(cy)
     return None
@@ -780,6 +828,7 @@ DEFAULT_CFG = {
     "sub_equip":    True,
     "sub_walk":     True,
     "sub_sell":     True,
+    "sub_sell_all": False,       # sells the whole backpack, so everyone turns it on for themselves
     "ignore_focus": False,
     "show_boxes":   True,
     "worlds":       [],      # empty = best unlocked world
@@ -814,7 +863,7 @@ state = {
     "update":     False,
     "panel":      (0.0, (0, 0, 0, 0), None),
     "panel_off":  0.0,       # since when captures can't see the panel, 0 = they can
-    "under_panel": 0.0,      # when a purple circle was last seen under it
+    "panel_tall": 290, "under_panel": 0.0,      # when a purple circle was last seen under it
     "clicks":     0,
     "detected":   False,
     "error":      "",
@@ -827,7 +876,7 @@ walk_held  = {"on": False, "key": "w"}   # the walking keys being held
 _cam = None
 _cam_lock = threading.Lock()
 
-PANEL_WIDTH, PANEL_TALL = 290, 262               # biggest the panel gets
+PANEL_WIDTH, PANEL_TALL = 290, 290               # biggest the panel gets
 
 def panel_corner(w, h):
     """Left and bottom edge of the panel inside a view."""
@@ -843,7 +892,7 @@ def grab_frame():
     if shot is not None and cfg["show_boxes"] and not (clear and state["panel_off"] == off):
         if not shot.flags.writeable: shot = shot.copy()
         x, y = panel_corner(shot.shape[1], shot.shape[0])
-        shot[max(0, y - PANEL_TALL):y, x:x + PANEL_WIDTH] = 0
+        shot[max(0, y - state["panel_tall"]):y, x:x + PANEL_WIDTH] = 0
     return shot, l, t
 
 def roblox_showing():
@@ -976,7 +1025,7 @@ def hover_worker():
         cx, cy = cursor()
         now = time.time()
         left, bottom = panel_corner(w, h)
-        if found and found[1]*h < left + PANEL_WIDTH + 40 and bottom - PANEL_TALL - 40 < found[2]*h < bottom + 40:
+        if found and found[1]*h < left + PANEL_WIDTH + 40 and bottom - state["panel_tall"] - 40 < found[2]*h < bottom + 40:
             state["under_panel"] = now
         spot = coach.step(now, found, ((cx - ox) / h, (cy - oy) / h), w / h)
         with state_lock:
@@ -1003,7 +1052,7 @@ def _hold_key(keys):
 def _hold_w(on): _hold_key("w" if on else None)
 
 nav = {"kind": None, "seen": 0.0, "sure": 0, "turned": 0.0, "found": None, "keys": None, "near": False,
-       "step": 0, "turns": 0, "best": None, "moved": 0.0, "struggle": 0, "side": 1, "high": None, "zoomed": False}
+       "step": 0, "turns": 0, "best": None, "moved": 0.0, "struggle": 0, "side": 1, "high": None, "zoomed": False, "hud": 0.0, "backs": 0}
 
 class Routes:
     """Remembers how far to turn to see the ledge, for each place a walk starts from.
@@ -1092,7 +1141,7 @@ def start_walk(kind):
     """A new walk to the ledge. Nothing moves until the first look."""
     _hold_key(None)
     nav.update(kind=kind, seen=0.0, sure=0, turned=0.0, found=None, keys=None, near=False,
-               step=0, turns=0, best=None, moved=0.0, struggle=0, high=None)
+               step=0, turns=0, best=None, moved=0.0, struggle=0, high=None, backs=0)
 
 def walk_arrived(now):
     """The scope opened. When that came from this walk, remember the way."""
@@ -1100,22 +1149,29 @@ def walk_arrived(now):
         routes.learn(nav["kind"], nav["found"])
     nav.update(kind=None, found=None, sure=0)
 
+def ground(x, y, shape):
+    """The floor under a point of the view, seen from the camera, in camera heights: (right, away)."""
+    pitch = np.radians({True: 32, False: 15, None: 22}[nav["high"]])
+    u, v = (x - 0.5) * 1.4 * shape[1] / shape[0], (y - 0.5) * 1.4         # Roblox looks 70 degrees high
+    down = max(0.06, np.sin(pitch) + v * np.cos(pitch))
+    return np.array([u, np.cos(pitch) - v * np.sin(pitch)]) / down
+
+def heading(way): return float(np.arctan2(way[0], way[1])), float(np.linalg.norm(way))
+
 def ledge_way(ledge, shape):
     """Direction (0 = away from the camera, right is above zero) and distance from the character,
     who is always in the middle of the view, to the closest part of the ledge."""
-    pitch = np.radians({True: 32, False: 15, None: 22}[nav["high"]])
-    wide = shape[1] / shape[0]
-    def ground(x, y):
-        u, v = (x - 0.5) * 1.4 * wide, (y - 0.5) * 1.4            # Roblox looks 70 degrees high
-        down = max(0.06, np.sin(pitch) + v * np.cos(pitch))
-        return np.array([u, np.cos(pitch) - v * np.sin(pitch)]) / down
-    me = ground(0.5, 0.54)
+    me = ground(0.5, 0.54, shape)
     a, b = np.array(ledge[0]), np.array(ledge[1])
-    ways = [ground(*(a + (b - a) * t)) - me for t in np.linspace(0.12, 0.88, 9)]
+    ways = [ground(*(a + (b - a) * t), shape) - me for t in np.linspace(0.12, 0.88, 9)]
     way = min(ways, key=np.linalg.norm)
-    across = ground(*ledge[2]) - ground(*((a + b) / 2))
-    way = way + 0.25 * across / max(1e-6, np.linalg.norm(across))         # close by, this decides: over the glow, onto the orange
-    return float(np.arctan2(way[0], way[1])), float(np.linalg.norm(way))
+    across = ground(*ledge[2], shape) - ground(*((a + b) / 2), shape)
+    return heading(way + 0.25 * across / max(1e-6, np.linalg.norm(across)))      # close by, this decides: over the glow, onto the orange
+
+def stand_way(sign, shape):
+    """Direction and distance to the floor in front of the SELL stand, a few letters below its sign."""
+    x, y, tall = sign
+    return heading(ground(x, min(0.98, y + 4.8 * tall), shape) - ground(0.5, 0.54, shape))
 
 walk_keys = ("w", "wd", "d", "sd", "s", "sa", "a", "wa")          # every 45 degrees, clockwise
 
@@ -1126,13 +1182,25 @@ def pens_ahead(hsv):
     if len(xs) < 110 or np.median(ys) + 20 > 0.62 * 135: return None
     return float(np.median(xs) + 18) / 240 - 0.5
 
+def lobby_buttons(hsv):
+    """The blue Index button is there. It goes away the moment the scope starts to open."""
+    h, w = hsv.shape[:2]
+    spot = hsv[int(h*0.535):int(h*0.575), int(w*0.024):int(w*0.048)]
+    return ((spot[..., 0] >= 98) & (spot[..., 0] <= 118) & (spot[..., 1] > 120) & (spot[..., 2] > 140)).mean() > 0.4
+
 def walk_step(hsv, now):
-    """Walk onto the orange ledge, which opens the scope. Returns the phase."""
-    ledge = find_ledge(hsv)
-    if ledge:
-        way, far = ledge_way(ledge, hsv.shape)
+    """Walk onto the orange ledge, which opens the scope, or to the SELL stand. Returns the phase."""
+    selling = nav["kind"] == "sell"
+    goal = "SELL stand" if selling else "orange strip"
+    if lobby_buttons(hsv): nav["hud"] = now
+    elif now - nav["hud"] < 5:                   # moving the camera now would end up in the scope
+        _hold_key(nav["keys"] if nav["found"] is not None else None)
+        return "scope is opening"
+    seen = find_sell_sign(hsv) if selling else find_ledge(hsv)
+    if seen:
+        way, far = (stand_way if selling else ledge_way)(seen, hsv.shape)
         nav.update(seen=now, sure=nav["sure"] + 1, near=far < 0.5, turns=0, step=max(1, nav["step"]))
-        if nav["sure"] < 2: return "strip seen"
+        if nav["sure"] < 2: return goal + " seen"
         if nav["found"] is None: nav.update(found=nav["turned"], best=None)
         if nav["best"] is None or far < nav["best"] * 0.96:
             if nav["best"] is not None: nav["struggle"] = 0       # getting closer
@@ -1144,25 +1212,29 @@ def walk_step(hsv, now):
         if old is None or abs((np.degrees(way) - 45 * walk_keys.index(old) + 180) % 360 - 180) > 30:
             nav["keys"] = walk_keys[int(round(np.degrees(way) / 45)) % 8]
         _hold_key(nav["keys"])
-        return "walk: to orange strip"
-    if nav["found"] is not None and now - nav["seen"] < (4.0 if nav["near"] else 1.2):
+        return "walk: to " + goal
+    if nav["found"] is not None and now - nav["seen"] < (4.0 if nav["near"] else 2.0):
         _hold_key(nav["keys"])                   # the ledge is under the character just before the scope opens
         return "walk: stepping on"
     _hold_key(None)
-    if nav["found"] is not None: nav.update(found=None, step=1, turns=0)
+    if nav["found"] is not None:                 # it was right here: step back until it shows again, do not spin
+        nav.update(found=None, step=1, turns=0, backs=nav["backs"] + 1, best=None, moved=now)
+        nav["struggle"] += nav["backs"] > 1
+        _hold_key(walk_keys[(walk_keys.index(nav["keys"] or "w") + 4) % 8]); time.sleep(0.5); _hold_key(None)
+        return "stepping back to see the " + goal
     nav["sure"] = 0
-    look = "search: looking for strip"
+    look = "search: looking for " + goal
     if nav["step"] < 3: nav["step"] += 1; return look             # a few looks before moving anything
     if nav["step"] == 3:
         nav["step"] = 4
-        if nav["high"] is None: set_view(routes.data.get("high", True)); return look
+        if nav["high"] is None and not nav["backs"]: set_view(routes.data.get("high", True)); return look
     if nav["step"] == 4:
         nav["step"] = 5
         pens, known = pens_ahead(hsv), routes.get(nav["kind"])
         if pens is not None:                     # the ledge is opposite the pens
             turn(1.5 + pens * 0.85 if pens < 0 else -1.5 + pens * 0.85)
             return "turning around"
-        if known and not nav["turned"]: turn(known); return "turning to where the strip was"
+        if known and not nav["turned"]: turn(known); return f"turning to where the {goal} was"
     nav["turns"] += 1
     if nav["turns"] % 11 == 0:                   # full circle, nothing seen
         nav["struggle"] += 2
@@ -1223,7 +1295,7 @@ def new_hunt():
             "glide": None, "sign": None, "floor": None, "feet": None, "tries": 0,
             "hold": 0.0, "want": None, "came": 0.0,
             "side": None, "from": None, "sent": [0.0, 0.0], "shown": 0, "pic": 0.0,
-            "checked": [], "blind": 0, "fresh": True, "stale": 0, "empty": 0}
+            "checked": [], "blind": 0, "fresh": True, "stale": 0, "empty": 0, "lost": False, "ups": 0}
 
 hunt = new_hunt()
 
@@ -1432,23 +1504,26 @@ def aim_report(hsv):
     if feet_ok(hsv, x, feet): return f"{want}: would shoot"
     return f"{here or 'unknown floor or too far'}: would NOT shoot (hunting {want})"
 
-def find_feet(hsv):
+def find_feet(hsv, sure=False):
     """Where the animal under the crosshair ends and bare floor starts (0 to 1), or None.
 
-    Works on animals standing still. Needs 3% of floor in a row, so gaps between legs do not count."""
+    Works on animals standing still. Needs 3% of floor in a row, so gaps between legs do not count.
+    sure: None as well when the "floor" may be another animal of the same colour right beside it."""
     h, w = hsv.shape[:2]
-    clear = 0
+    clear, doubt, look = 0, 0, floor_look(hunt["want"])
     for y in np.arange(0.50, 0.72, 0.01):
         rows = hsv[int(h*y):int(h*(y+0.01)), int(w*0.43):int(w*0.57)].astype(int)
         n = rows.shape[1]
         under = rows[:, int(n*0.42):int(n*0.58)]
-        bare = False
+        same = []
         for a, b in ((0.0, 0.22), (0.78, 1.0)):
             floor = np.median(rows[:, int(n*a):int(n*b)].reshape(-1, 3), axis=0)
             hue = np.abs((under[..., 0] - floor[0] + 90) % 180 - 90)
-            bare = bare or ((hue <= 9) & (np.abs(under[..., 1] - floor[1]) <= 50)).mean() > 0.6
-        clear = clear + 1 if bare else 0
-        if clear == 3: return y - 0.02
+            if ((hue <= 9) & (np.abs(under[..., 1] - floor[1]) <= 50)).mean() > 0.6: same.append(floor)
+        clear = clear + 1 if same else 0
+        good = look is None or any(matches_look(f[0], f[1], look) for f in same)
+        doubt = doubt + (not good) if same else 0
+        if clear == 3: return None if sure and doubt >= 2 else y - 0.02
     return None
 
 def update_floor(hsv, worlds):
@@ -1472,13 +1547,15 @@ def update_floor(hsv, worlds):
 def why_not(hsv):
     """Why the animal under the crosshair must not be shot, or None when it is good."""
     if is_exact(hunt["want"]):
-        feet = find_feet(hsv)
-        if feet is None: return "feet not found"
+        # An animal behind the wall right above one in reach looks like one tall animal, so know where the wall is.
+        if hunt["travel"] == "top" and hunt["sign"] is None and hunt["last"] - hunt["since"] < 3: return "range sign not found"
+        feet = find_feet(hsv, sure=True)
+        if feet is None: return "wrong floor colour" if find_feet(hsv) else "feet not found"
         return None if feet_ok(hsv, hsv.shape[1] / 2, feet) else f"not on {hunt['want']} floor in reach"
     if hunt["floor"] is None: return "floor not found"
     if hunt["travel"] == "top" and hunt["sign"] is None: return "range sign not found"
-    feet = find_feet(hsv)
-    if feet is None: return "feet not found"
+    feet = find_feet(hsv, sure=True)
+    if feet is None: return "wrong floor colour" if find_feet(hsv) else "feet not found"
     base = hunt["sign"] if hunt["travel"] == "top" else 0.0
     if feet <= base + hunt["floor"][2]: return "behind the range wall"
     if feet >= base + hunt["floor"][3]: return "in a nearer world"
@@ -1546,6 +1623,37 @@ def learn_shot(world, floor, hit):
                 aim.data["floors"][world] = [int(first + low - 3) % 180, int(first + high + 3) % 180, max(0, pale - 12), min(255, strong + 12)]
                 auto.append(world)
     aim.save()
+
+def sky_end(hsv):
+    """How far down the scope the sky reaches (0 to 1), or 0.0 when there is none in it."""
+    h, w = hsv.shape[:2]
+    small = cv2.resize(hsv, (480, h * 480 // w), interpolation=cv2.INTER_AREA)
+    h = small.shape[0]
+    sides = np.r_[240-int(h*0.22):240-int(h*0.03), 240+int(h*0.03):240+int(h*0.22)]      # beside the crosshair line
+    rows = small[int(h*0.18):int(h*0.93)][:, sides]             # below the title
+    blue = (rows[..., 0] >= 100) & (rows[..., 0] <= 113) & (rows[..., 1] > 150) & (rows[..., 2] > 170)
+    found = np.flatnonzero(blue.mean(axis=1) > 0.35)
+    if not len(found) or found[0] > 0.12 * h: return 0.0        # something blue lower down is not the sky
+    gaps = np.flatnonzero(np.diff(found) > 0.12 * h)            # a cloud may lie in between
+    return float(found[gaps[0] if len(gaps) else -1] / h + 0.18)
+
+def level_out(hsv):
+    """Looking at the ground or the sky, whatever got the aim there: turn back to the animals. True when it had to."""
+    if hunt["shown"] or hunt["hold"] or hunt["ups"] > 5: return False
+    h, end = hsv.shape[0], sky_end(hsv)
+    # An animal can hide the sign for a moment, and close below the sign there is no sky either.
+    if end == 0 and hunt["sign"] is not None and hunt["blind"] < 3: return False
+    most, right = (0.32, 0.20) if hunt["travel"] == "top" else (0.60, 0.42)      # at the range wall the sky ends higher
+    if 0 < end <= most:
+        if hunt["lost"]: hunt["pos"][1] = (right - end) * h     # level again, count from here
+        hunt.update(lost=False, ups=0)
+        return False
+    hunt["ups"] = hunt["ups"] + 1 if end == 0 else 0
+    if hunt["ups"] > 5: down = 5 * 0.22                         # no blue sky here at all: go back, use the old way
+    else: down = end - right if end else -0.22
+    hunt.update(lost=hunt["ups"] <= 5, sign=None, side=None, floor=None, targets=[], checked=[], feet=None, look=0, blind=0, mode="point")
+    scope_move(0.0, down * h)
+    return True
 
 def scope_step(hsv, rarities, now, worlds=()):
     """One look through the scope. Returns (phase, fired)."""
@@ -1622,6 +1730,7 @@ def scope_step(hsv, rarities, now, worlds=()):
     if hunt["hold"] and seen in rarities and hunt["mode"] in ("point", "look", "spot"):
         hunt["mode"] = "visit"                   # a picked one is right here, do not look elsewhere
         return f"locking on:{seen}", False
+    if hunt["mode"] in ("point", "look", "spot", "visit") and level_out(hsv): return "scope: looking back at the animals", False
     view, scale = scope_view(hsv)
     mode = hunt["mode"]
     if mode == "probe":
@@ -1840,15 +1949,18 @@ def estimate(luck, world, rarity):
 
 def money(n):
     for unit, name in ((1e18, "Qi"), (1e15, "Qa"), (1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
-        if n >= unit: return f"${n/unit:.3g}{name}"
+        if n >= unit:                            # three digits, cut off like the game does
+            n = n / unit * (1 + 1e-9)
+            digits = 2 if n < 10 else 1 if n < 100 else 0
+            return f"${int(n * 10**digits) / 10**digits:g}{name}"
     return f"${n:.0f}"
 
-hatch = {"at": 0.0, "world": None, "rarity": None, "floor": None, "luck": 0, "last": 0, "names": [], "by_bot": True,
+hatch = {"at": 0.0, "world": None, "rarity": None, "floor": None, "luck": 0, "last": 0, "names": [], "taught": False, "by_bot": True,
          "lines": [("head", "Hatch estimate"), ("dim", "Shows after the next hit")]}
 
 def hatch_start(now):
     hatch.update(at=now, world=last_shot["world"], rarity=last_shot["rarity"], floor=last_shot["floor"],
-                 luck=0, last=0, names=[], by_bot=True, lines=[("head", "Hit! Rolling the dice")])
+                 luck=0, last=0, names=[], taught=False, by_bot=True, lines=[("head", "Hit! Rolling the dice")])
 
 def hatch_step(hsv, now):
     """One look at the dice or the reveal."""
@@ -1867,12 +1979,39 @@ def hatch_step(hsv, now):
             rest = [z for z in SIZES if z not in best]
             hatch["lines"].append(("dim", ", ".join(f"{z.capitalize()} {sizes[z]:.0%}" for z in rest[:2])))
             hatch["lines"].append(("dim", ", ".join(f"{z.capitalize()} {sizes[z]:.0%}" for z in rest[2:])))
-            types = [f"{m.capitalize() or 'Plain'} {p:.0%}" for m, p in kinds.items()]
-            hatch["lines"] += [("text", ", ".join(types[:3])), ("text", ", ".join(types[3:]))]
+            hatch["lines"].append(("dim", f"{best[0].capitalize()} plain {kinds['']:.0%}, or with a type:"))
+            for kind in list(kinds)[1:]:
+                pay = " or ".join(money(base * (SIZES[best[0]] + MUTATIONS[kind])) for base in worth[:2])
+                hatch["lines"].append(("text", f"{kind.capitalize()} {kinds[kind]:.0%}" + (f": {pay}" if pay else "")))
+            hatch["lines"].append(("dim", f"Trained on {len(aim.data['hatches'])} of your hatches"))
         hatch["last"] = luck
         return
     size, kind, animal, world = read_hatch(hsv)
-    if animal: hatch["names"].append((SIZES.get(size, 0), size, kind, animal, world))
+    if animal:
+        read = (SIZES.get(size, 0), size, kind, animal, world)
+        # Read twice the same. The game counts the size up, so a bigger one replaces what was learned a moment ago.
+        old = hatch["taught"]
+        if size and hatch["names"][-1:] == [read] and read != old and (not old or read[0] >= old[0]): hatch_teach(*read[1:])
+        hatch["names"].append(read)
+
+def hatch_teach(size, kind, animal, world):
+    """Learn the odds from this hatch, and show on the panel what that changed."""
+    if hatch["taught"] and hatch["luck"] > 1: aim.data["hatches"].pop(); aim.data["score"].pop()
+    hatch["taught"] = (SIZES[size], size, kind, animal, world)
+    slot = next(i for a, w, i, _ in animal_list if a == animal and w == world)
+    worth = WORLD_MONEY[world] * SLOTS[slot] * (SIZES[size] + MUTATIONS[kind])
+    full = " ".join(x.capitalize() for x in (kind, "" if size == "NORMAL" else size) if x)
+    hatch["lines"] = hatch["lines"][:1] + [("good", f"Got {full} {spoken[animal]}".replace("  ", " ")), ("text", f"{money(worth)}/s")]
+    if hatch["luck"] <= 1: return
+    before = estimate(hatch["luck"], None, None)
+    top = size in sorted(before[0], key=lambda z: -before[0][z])[:3]
+    aim.data["score"] = (aim.data["score"] + [[top, round(before[1][kind], 2)]])[-50:]
+    aim.data["hatches"] = (aim.data["hatches"] + [[hatch["luck"], size, kind]])[-300:]
+    after = estimate(hatch["luck"], None, None)
+    hatch["lines"] += [("dim", f"Training, hatch {len(aim.data['hatches'])}:"),
+                       ("good", f"{size.capitalize()} {before[0][size]:.1%} \u2192 {after[0][size]:.1%}"),
+                       ("good", f"{kind.capitalize() or 'Plain'} {before[1][kind]:.1%} \u2192 {after[1][kind]:.1%}"),
+                       ("dim", f"Size in my top 3: {sum(hit for hit, _ in aim.data['score'])} of last {len(aim.data['score'])}")]
 
 def hatch_ready(prompt_since, now):
     return bool(hatch["names"]) or now - prompt_since > 1.2
@@ -1886,19 +2025,7 @@ def hatch_done():
         return
     animal = collections.Counter(n[3] for n in names).most_common(1)[0][0]
     _, size, kind, _, world = max((n for n in names if n[3] == animal), key=lambda n: n[0])
-    slot = next(i for a, w, i, _ in animal_list if a == animal and w == world)
-    if size:
-        worth = WORLD_MONEY[world] * SLOTS[slot] * (SIZES[size] + MUTATIONS[kind])
-        full = " ".join(x.capitalize() for x in (kind, "" if size == "NORMAL" else size) if x)
-        full = f"{full} {spoken[animal]}".strip()
-        hatch["lines"] = hatch["lines"][:1] + [("good", f"Got {full}"), ("text", f"{money(worth)}/s")]
-        # What the panel said before the reveal, against what came out, so it shows whether learning helps.
-        if hatch["luck"] > 1:
-            said = estimate(hatch["luck"], None, None)
-            aim.data["score"] = (aim.data["score"] + [[size in sorted(said[0], key=lambda z: -said[0][z])[:3], round(said[1][kind], 2)]])[-50:]
-            right = sum(hit for hit, _ in aim.data["score"])
-            hatch["lines"].append(("dim", f"Size in my top 3: {right} of last {len(aim.data['score'])}"))
-            aim.data["hatches"] = (aim.data["hatches"] + [[hatch["luck"], size, kind]])[-300:]
+    if size and hatch["taught"] != (SIZES[size], size, kind, animal, world): hatch_teach(size, kind, animal, world)
     floor = hatch["floor"]
     if world != want and floor and not is_exact(want):
         # The name says it was another world: never shoot on that floor again while hunting here.
@@ -1931,7 +2058,8 @@ def farm_worker():
     need_equip, paw_t, paw_tries = False, 0.0, 0
     walk_t, caught_t, shot_t, sell_t, sell_at = 0.0, 0.0, 0.0, 0.0, None
     walk_kind = "start"                          # where the next walk starts from
-    prompt_t = 0.0
+    prompt_t = menu_look = 0.0
+    selling = {"want": False, "from": 0.0, "at": 0.0, "asked": 0.0, "done": 0.0}
     while not stop_flag.is_set():
         with state_lock:
             on, teach, state["teach"] = state["farm_on"], state["teach"], None
@@ -1954,6 +2082,7 @@ def farm_worker():
             continue
         if not on:
             _hold_w(False); walk_t, walk_kind = 0.0, "start"
+            selling.update(want=False, at=0.0, asked=0.0)
             with state_lock:
                 state["farm_phase"] = "idle"
                 state["focused"] = False
@@ -2007,6 +2136,28 @@ def farm_worker():
         if cfg["show_boxes"]:
             with state_lock: state["panel"] = (now, (ox, oy, w, h), hatch["lines"])
         walk_from, walk_t = walk_t, 0.0
+        if now - menu_look > 0.4 or selling["at"]:       # the Sell Animals window
+            menu_look = now
+            button, close = find_sell_all(hsv), find_window_close(hsv)
+            if button or close:
+                _hold_key(None)
+                if not selling["at"]:
+                    selling["at"] = now
+                    if nav["kind"] == "sell": walk_arrived(nav["seen"] + 1 if nav["seen"] else now)
+                    start_walk(None)
+                if now - selling["at"] > 10: selling["want"] = False      # the clicks do nothing, close it
+                if button and button[0] == "sure" and selling["want"]:
+                    # Only the answer to our own click, never one the player opened.
+                    if selling["asked"] and now - selling["asked"] < 5 and click_at(button[1], "sell all: sure"):
+                        selling.update(asked=0.0, want=False, done=now)
+                elif button and button[0] == "all" and selling["want"]:
+                    if now - selling["asked"] > 1.5 and click_at(button[1], "sell all"): selling["asked"] = now
+                elif close and now - max(selling["done"], selling["at"]) > 0.9:      # sold, or nothing to sell
+                    selling["want"] = False
+                    click_at(close, "closing sell window")
+                    walk_kind = walk_kind or "stand"
+                time.sleep(0.1); continue
+            selling.update(at=0.0, asked=0.0)
         if cfg["sub_sell"] and now - caught_t < 30:      # only offered right after a catch
             if now - sell_t < 6:
                 yes = find_yes_button(hsv)
@@ -2032,7 +2183,7 @@ def farm_worker():
             with state_lock:
                 state["farm_phase"] = phase
                 state["clicks"] += fired
-                if cfg["show_boxes"]: state["panel"] = (now, (ox, oy, w, h), panel_lines(now) + hatch["lines"])
+                if cfg["show_boxes"]: state["panel"] = (now, (ox, oy, w, h), (panel_lines(now) + hatch["lines"])[:10])
             if fired: last_click_t = caught_t = shot_t = now
             time.sleep(0.6 if fired else 0.005); continue
         if hatching(hsv) or now - shot_t < 4:        # the bars take a moment to slide in after a shot
@@ -2050,7 +2201,7 @@ def farm_worker():
             time.sleep(0.1); continue
         equip = find_equip_best(hsv)
         if need_equip and equip and cfg["sub_equip"]:
-            if click_at(equip, "equip"): need_equip = False
+            if click_at(equip, "equip"): need_equip, selling["want"] = False, cfg["sub_sell_all"]
             time.sleep(0.5); continue
         if equip:
             _hold_w(False)
@@ -2068,6 +2219,14 @@ def farm_worker():
             paw_t = 0.0                              # menu never showed, click again
             if paw_tries < 3: continue
             need_equip = False
+        if selling["want"]:
+            if nav["kind"] != "sell": start_walk("sell"); selling["from"] = now
+            if nav["struggle"] < 5 and now - selling["from"] < 40:
+                phase = walk_step(hsv, now)
+                with state_lock: state["farm_phase"] = phase
+                time.sleep(0.05); continue
+            selling["want"] = False              # can't get there: hunt on, sell after the next catch
+            routes.failed("sell"); start_walk(None); walk_kind = "stand"
         if cfg["sub_walk"]:
             walk_t = walk_from or now
             if nav["struggle"] >= 6 or now - walk_t > 90:        # tried many ways and never got closer
@@ -2120,7 +2279,7 @@ class Panel(tk.Toplevel):
         self.withdraw()
         self.overrideredirect(True)
         self.attributes("-topmost", True)
-        self.rows = [tk.Label(self, bg="#101018", font=(UI_FONT, 11, "bold"), anchor="w", padx=10) for _ in range(9)]
+        self.rows = [tk.Label(self, bg="#101018", font=(UI_FONT, 10, "bold"), anchor="w", padx=10) for _ in range(14)]
         self.lines, self.spot, self.hwnd, self.peeked = None, None, None, 0.0
         self.draw()
 
@@ -2130,7 +2289,7 @@ class Panel(tk.Toplevel):
         if lines != self.lines:                  # nothing is drawn while nothing changes
             if lines and self.lines and len(lines) != len(self.lines): self.spot = None
             for row, line in zip(self.rows, (lines or []) + [None] * len(self.rows)):
-                if line: row.configure(text=line[1], fg=self.colors[line[0]]); row.pack(fill="x", pady=1)
+                if line: row.configure(text=line[1], fg=self.colors[line[0]]); row.pack(fill="x")
                 else: row.pack_forget()
             if not lines: self.withdraw(); self.spot = None
             self.lines = lines
@@ -2139,6 +2298,7 @@ class Panel(tk.Toplevel):
             self.update_idletasks()
             tall = min(PANEL_TALL, self.winfo_reqheight() + 4)
             left, bottom = panel_corner(w, h)
+            state["panel_tall"] = tall
             self.geometry(f"{PANEL_WIDTH}x{tall}+{x + left}+{y + bottom - tall}")
             self.deiconify(); self.lift()
             self.update_idletasks()
@@ -2167,7 +2327,7 @@ class App(ctk.CTk):
     pages = (("Farm", "\uE768"), ("2x Circle", "\uE815"), ("Keys", "\uE765"))
     steps = (("sub_walk", "Walk to orange strip"), ("sub_shoot", "Shoot rarities in scope"),
              ("sub_continue", "Click to continue"), ("sub_paw", "Open pet menu"),
-             ("sub_equip", "Equip best"), ("sub_sell", "Sell when SELL? pops up"),
+             ("sub_equip", "Equip best"), ("sub_sell", "Sell when SELL? pops up"), ("sub_sell_all", "Sell all at the stand"),
              ("ignore_focus", "Run in the background"), ("show_boxes", "Accuracy visuals"))
 
     def __init__(self):
