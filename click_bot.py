@@ -12,6 +12,7 @@ import cv2
 import bettercam
 import psutil
 import customtkinter as ctk
+from PIL import Image
 from pynput import keyboard as kb
 from pynput import mouse as ms
 from pynput.mouse import Controller as MouseCtl, Button as MB
@@ -90,28 +91,28 @@ def human_move(target, duration=None):
     hid_move(target[0] - tx, target[1] - ty)
 
 # ---------- Roblox focus ----------
-def roblox_focused():
-    hwnd = user32.GetForegroundWindow()
-    if not hwnd: return False
+def is_roblox(hwnd):
+    title = ctypes.create_unicode_buffer(64)
+    user32.GetWindowTextW(hwnd, title, 64)
+    if not title.value: return False
     pid = wintypes.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     try:
-        return "roblox" in psutil.Process(pid.value).name().lower()
+        name = psutil.Process(pid.value).name().lower()
     except Exception:
-        return False
+        name = ""
+    if "studio" in name: return False
+    return "roblox" in name or title.value == "Roblox"   # Store version hides its process name
+
+def roblox_focused():
+    hwnd = user32.GetForegroundWindow()
+    return bool(hwnd) and is_roblox(hwnd)
 
 def find_roblox_hwnd():
     result = [None]
     WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
     def cb(hwnd, lparam):
-        if not user32.IsWindowVisible(hwnd): return True
-        pid = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        try:
-            name = psutil.Process(pid.value).name().lower()
-        except Exception:
-            return True
-        if "roblox" in name and user32.GetWindowTextLengthW(hwnd) > 0:
+        if user32.IsWindowVisible(hwnd) and is_roblox(hwnd):
             result[0] = hwnd
             return False
         return True
@@ -246,7 +247,7 @@ def find_paw_button(hsv):
     best, best_a = None, 0
     for c in cnts:
         a = cv2.contourArea(c)
-        if a < 1500 or a > 20000: continue
+        if not 1500 < a * (1920 / w) ** 2 < 20000: continue
         x, y, bw, bh = cv2.boundingRect(c)
         if bh == 0 or bw == 0: continue
         if not (0.6 < bw/bh < 1.6): continue        # roughly square
@@ -323,7 +324,7 @@ def find_rarity(hsv, enabled):
         if not high.any(): continue                  # Secret = rainbow, skip
         m = cv2.inRange(roi, low, high) & (outlined * 255)
         left, right = cv2.countNonZero(m[:, :mid]), cv2.countNonZero(m[:, mid:])
-        if min(left, right) > 120 and left + right > best_n:
+        if min(left, right) > 120 * (w / 1920) ** 2 and left + right > best_n:
             best, best_n = name, left + right
     return best if best in enabled else None
 
@@ -366,6 +367,7 @@ state = {
     "farm_phase": "idle",
     "clicks":     0,
     "detected":   False,
+    "error":      "",
 }
 state_lock = threading.Lock()
 stop_flag  = threading.Event()
@@ -383,15 +385,25 @@ def grab_frame():
     rect, origin = wintypes.RECT(), wintypes.POINT(0, 0)
     user32.GetClientRect(hwnd, ctypes.byref(rect))
     user32.ClientToScreen(hwnd, ctypes.byref(origin))
+    l, t = origin.x, origin.y
+    r, b = l + rect.right, t + rect.bottom
+    if rect.right < 400 or rect.bottom < 300: return None, 0, 0
     with _cam_lock:
         if _cam is None:
-            _cam = bettercam.create(output_color="BGR")
-        # shortcut: main monitor only, add per-output cameras if Roblox runs on another
-        l, t = max(0, origin.x), max(0, origin.y)
-        r = min(_cam.width, origin.x + rect.right)
-        b = min(_cam.height, origin.y + rect.bottom)
-        if r - l < 400 or b - t < 300: return None, 0, 0
-        return _cam.grab(region=(l, t, r, b)), l, t
+            try:
+                _cam = bettercam.create(output_color="BGR")
+            except Exception:
+                _cam = False                     # some laptops refuse fast capture
+        if _cam and l >= 0 and t >= 0 and r <= _cam.width and b <= _cam.height:
+            try:
+                return _cam.grab(region=(l, t, r, b)), l, t
+            except Exception:
+                _cam = False
+    # Same call PIL.ImageGrab makes. That module is not inside the shipped exe.
+    (sx, sy), (sw, sh), data = Image.core.grabscreen_win32(False, True)[:3]
+    screen = np.frombuffer(data, np.uint8).reshape(sh, (sw*3 + 3) & -4)[::-1, :sw*3].reshape(sh, sw, 3)
+    l2, t2 = max(l, sx), max(t, sy)
+    return screen[t2-sy:b-sy, l2-sx:r-sx].copy(), l2, t2
 
 def toggle_hover():
     with state_lock:
@@ -683,6 +695,9 @@ class App(ctk.CTk):
         footer.pack(fill="x", padx=12, pady=(0, 10))
         self._icon_btn(footer, "Snap",   self.save_snap).pack(side="left")
         self._icon_btn(footer, "Reload", self.hard_reload).pack(side="left", padx=6)
+        self.error_lbl = ctk.CTkLabel(footer, text="", text_color=DANGER, font=F(11),
+                                      wraplength=180, justify="left")
+        self.error_lbl.pack(side="left", padx=4)
 
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(120, self.tick)
@@ -858,7 +873,7 @@ class App(ctk.CTk):
             hov = state["hover_on"]; farm = state["farm_on"]
             foc = state["focused"]; det = state["detected"]
             ph = state["farm_phase"]
-            clks = state["clicks"]
+            clks = state["clicks"]; err = state["error"]
         self.hover_btn.configure(
             text="ON" if hov else "OFF",
             fg_color="#16a34a" if hov else PILL)
@@ -867,7 +882,7 @@ class App(ctk.CTk):
             fg_color="#16a34a" if farm else PILL)
         if hov:
             if not foc:
-                self.hover_state.configure(text="waiting for Roblox focus", text_color="#888")
+                self.hover_state.configure(text="can't find Roblox, open the game", text_color="#888")
             elif det:
                 self.hover_state.configure(text="hovering purple button", text_color="#39d353")
             else:
@@ -879,18 +894,32 @@ class App(ctk.CTk):
                 else "#ff5555" if "no roblox" in ph \
                 else "#2aa0ff"
         self.farm_phase_lbl.configure(text=f"{ph}   ({clks} clicks)", text_color=color)
+        self.error_lbl.configure(text=err)
         running = hov or farm
         self.status_pill.configure(
             text="running" if running else "idle",
             fg_color="#16a34a" if running else "#2a2a33")
         self.after(120, self.tick)
 
+def keep_running(worker):
+    """Restart a worker that crashed and show why, instead of dying silently."""
+    import traceback
+    while not stop_flag.is_set():
+        try:
+            worker()
+        except Exception as e:
+            _hold_w(False)
+            with state_lock: state["error"] = f"{type(e).__name__}: {e}"[:90]
+            with open(os.path.join(HERE, "error.log"), "a", encoding="utf-8") as f:
+                f.write(time.strftime("%Y-%m-%d %H:%M:%S\n") + traceback.format_exc() + "\n")
+            time.sleep(2)
+
 def main():
     rebuild_hotkeys()
     kb.Listener(on_press=on_key).start()
     ms.Listener(on_click=on_click).start()
-    threading.Thread(target=hover_worker, daemon=True).start()
-    threading.Thread(target=farm_worker,  daemon=True).start()
+    threading.Thread(target=keep_running, args=(hover_worker,), daemon=True).start()
+    threading.Thread(target=keep_running, args=(farm_worker,), daemon=True).start()
     App().mainloop()
     stop_flag.set()
 
