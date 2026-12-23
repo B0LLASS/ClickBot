@@ -266,9 +266,17 @@ def find_continue_prompt(hsv):
     return bool((bar[..., 2] < 60).mean() > 0.7 and white.mean() > 0.01)
 
 def find_orange_strip(hsv):
+    # Up close the ledge is several times bigger, so look again at smaller sizes.
+    for width, least in ((960, 0.083), (480, 0.4), (240, 0.4)):
+        hit = strip_at(hsv, width, least)
+        if hit and (width == 960 or hit[1] > hsv.shape[0] * 0.48): return hit
+    return None
+
+def strip_at(hsv, sw, least):
     """Centre of the orange ledge: orange floor, white glow, then green grass."""
     h, w = hsv.shape[:2]
-    small = cv2.resize(hsv, (960, 540), interpolation=cv2.INTER_NEAREST)
+    sh = sw * 9 // 16
+    small = cv2.resize(hsv, (sw, sh), interpolation=cv2.INTER_NEAREST)
     orange = cv2.inRange(small, *ORANGE_STRIP) > 0
     glow = (small[..., 1] < 110) & (small[..., 2] > 235)
     grass = cv2.inRange(small, np.array([42, 140, 150]), np.array([65, 255, 255])) > 0
@@ -280,8 +288,8 @@ def find_orange_strip(hsv):
     under = np.zeros_like(edge)
     for d in range(2, 24, 2): under[:-d] |= grass[d:]
     edge &= under
-    edge[:int(540*0.35)] = False                 # sky, signs and trees
-    edge[:, :70] = False                         # shop and index buttons
+    edge[:int(sh*0.35)] = False                 # sky, signs and trees
+    edge[:, :int(sw*0.073)] = False                         # shop and index buttons
     m = cv2.dilate(edge.astype(np.uint8), np.ones((15, 141), np.uint8))
     n, labels = cv2.connectedComponents(m)       # joins pieces split by players
     labels[~edge] = 0
@@ -289,10 +297,10 @@ def find_orange_strip(hsv):
     if not len(sizes) or sizes.max() < 60: return None
     ys, xs = np.nonzero(labels == 1 + sizes.argmax())
     left, right = np.percentile(xs, [2, 98])
-    if right - left < 80: return None
+    if right - left < sw * least: return None
     bend = np.abs(ys - np.polyval(np.polyfit(xs, ys, 1), xs))
     if np.percentile(bend, 80) > 6: return None    # fences are scattered, the ledge is straight
-    return (int((left + right) / 2 * w/960), int(np.median(ys) * h/540))
+    return (int((left + right) / 2 * w/sw), int(np.median(ys) * h/sh))
 
 def scope_active(hsv):
     # The middle of each side is black only in the scope, not on reveal screens.
@@ -514,7 +522,7 @@ def _hold_w(on):
     elif not on and walk_held["on"]:
         kbd.release('w'); walk_held["on"] = False
 
-nav = {"seen": 0.0, "off": 0.0, "turns": 0}
+nav = {"seen": 0.0, "off": 0.0, "turns": 0, "near": False}
 
 def turn_camera(direction, seconds):
     k = KbKey.right if direction > 0 else KbKey.left
@@ -526,11 +534,12 @@ def walk_step(hsv, now):
     strip = find_orange_strip(hsv)
     if strip:
         off = strip[0] / w - 0.5
-        nav.update(seen=now, off=off, turns=0)
-        if abs(off) > 0.06: turn_camera(off, min(0.25, abs(off) * 0.6))
-        _hold_w(abs(off) < 0.3)
+        near = strip[1] > hsv.shape[0] * 0.6
+        nav.update(seen=now, off=off, turns=0, near=near)
+        if abs(off) > 0.06 and strip[1] < hsv.shape[0] * 0.82: turn_camera(off, min(0.25, abs(off) * 0.6))
+        _hold_w(near or abs(off) < 0.3)
         return "walk: to orange strip"
-    if now - nav["seen"] < 2.0 and abs(nav["off"]) < 0.3:
+    if now - nav["seen"] < (5.0 if nav["near"] else 2.0) and (nav["near"] or abs(nav["off"]) < 0.3):
         # The ledge slides under the character just before the scope opens.
         _hold_w(True)
         return "walk: stepping on"
