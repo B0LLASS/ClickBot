@@ -500,7 +500,7 @@ def find_floor(hsv, sign):
             first = k + 1                        # only the border line between two worlds
     if len(rows) - first < 3: return None
     floor = np.median(rows[first:first+3], axis=0)
-    return float(floor[0]), float(floor[1]), top, 1.0
+    return float(floor[0]), float(floor[1]), top, 0.75 - (sign or 0.0)   # end not seen: trust only what was seen
 
 FLOOR_LOOKS = {              # hue and saturation limits of floors that look alike
     "Kingdom": (80, 95, 185, 255),
@@ -805,7 +805,7 @@ def new_hunt():
             "pos": [0.0, 0.0], "targets": [], "look": 0, "seen": None, "shots": 0, "skip": 0.0,
             "travel": "up", "world": None, "since": 0.0, "last": 0.0, "knob": 0.0,
             "glide": None, "sign": None, "floor": None, "feet": None, "tries": 0,
-            "hold": 0.0, "want": None}
+            "hold": 0.0, "want": None, "came": 0.0}
 
 hunt = new_hunt()
 
@@ -834,20 +834,24 @@ def scope_move(dx, dy):
     hunt["glide"] = [dx, dy]
 
 def glide_step(height):
-    """One small part of the glide: quick at first, easing to a stop."""
-    dx, dy = hunt["glide"]
-    left = (dx*dx + dy*dy) ** 0.5
-    step = min(left, max(6.0, min(left * 0.35, height * 0.055)))
-    mx, my = [round(v * step / max(left, 1e-6) / hunt["gain"]) for v in (dx, dy)]
-    if mx or my:
+    """A few small mouse steps of the glide: quick at first, easing to a stop.
+
+    Several steps per look keep it smooth but get there before the animal walks off."""
+    for k in range(5):
+        dx, dy = hunt["glide"]
+        left = (dx*dx + dy*dy) ** 0.5
+        step = min(left, max(5.0, min(left * 0.25, height * 0.025)))
+        mx, my = [round(v * step / max(left, 1e-6) / hunt["gain"]) for v in (dx, dy)]
+        if not (mx or my):
+            hunt["glide"] = None
+            return False
+        if k: time.sleep(0.004)
         hid_move(mx, my)
         mx, my = mx * hunt["gain"], my * hunt["gain"]
         hunt["pos"][0] += mx; hunt["pos"][1] += my
         if hunt["sign"] is not None: hunt["sign"] -= my / height
         hunt["glide"] = [dx - mx, dy - my]
-        return True
-    hunt["glide"] = None
-    return False
+    return True
 
 reader = {"blind": False, "saved": False}   # blind: a whole trip went by with no name read
 
@@ -980,7 +984,8 @@ def scope_step(hsv, rarities, now, worlds=()):
 
     sign = max_range_height(hsv) if hunt["glide"] is None else None
     if sign is not None: hunt["sign"] = sign
-    seen = find_rarity(hsv, RARITY_SHAPES) if now >= hunt["skip"] else None
+    ready = now >= hunt["skip"] and hunt["mode"] not in ("probe", "measure")
+    seen = find_rarity(hsv, RARITY_SHAPES) if ready else None
     if seen in rarities:
         if not hunt["hold"] or hunt["glide"]:    # stop here, even in the middle of a glide
             hunt.update(hold=hunt["hold"] or now, glide=None, wait=now + 0.03, seen=None, mode="visit", feet=0.0, tries=0)
@@ -1005,12 +1010,15 @@ def scope_step(hsv, rarities, now, worlds=()):
             return f"skipped {seen}: {why}", False
     elif seen:
         hunt.update(hold=0.0, seen=None)
-        if hunt["glide"] is None: hunt.update(mode="visit", tries=9)   # not a wanted one: next animal
+        # Not a wanted one: next animal. Only after arriving at one, never while still searching,
+        # or a label that is always up would stop the search. The game shows a new label a bit late.
+        if hunt["mode"] in ("visit", "follow") and hunt["glide"] is None and now >= hunt["came"] + 0.15:
+            hunt.update(mode="visit", tries=9)
     elif hunt["hold"] and now - hunt["hold"] > 1.5:
         hunt.update(hold=0.0, seen=None)
     if hunt["glide"]:
         if glide_step(h): return label, False
-        hunt["wait"] = now + 0.05
+        hunt.update(wait=now + 0.05, came=now)
     if now < hunt["wait"]: return label, False
     view, scale = scope_view(hsv)
     mode = hunt["mode"]
