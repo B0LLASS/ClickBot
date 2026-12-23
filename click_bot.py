@@ -146,8 +146,8 @@ RARITY_RANGES = {
     "Ascended":  (np.array([85, 50, 220]),  np.array([105, 180, 255])),  # ice blue
     "Infinite":  (np.array([170, 180, 100]), np.array([180, 255, 200])), # dark red
 }
-ORANGE_STRIP = (np.array([15, 150, 180]), np.array([35, 255, 255]))
-EQUIP_GREEN  = (np.array([55, 150, 180]), np.array([80, 255, 255]))
+ORANGE_STRIP = (np.array([13, 120, 195]), np.array([26, 255, 255]))
+EQUIP_GREEN  = (np.array([42, 110, 150]), np.array([62, 255, 255]))
 PAW_ORANGE   = (np.array([15, 160, 200]), np.array([30, 255, 255]))
 PAW_BLUE     = (np.array([100, 200, 180]), np.array([115, 255, 255]))
 
@@ -206,16 +206,36 @@ def _largest_blob(mask, min_area=400):
     return (x + bw//2, y + bh//2, bw, bh, best_a)
 
 def find_equip_best(hsv):
+    # A green pill with white text and a dark frame. The grass floor has neither.
     h, w = hsv.shape[:2]
-    # bottom half, centre-ish
-    roi = hsv[int(h*0.55):h, int(w*0.25):int(w*0.75)]
-    m = cv2.inRange(roi, *EQUIP_GREEN)
-    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((5,15), np.uint8))
-    hit = _largest_blob(m, min_area=3000)
-    if not hit: return None
-    cx, cy, bw, bh, a = hit
-    if bw / max(bh, 1) < 3: return None             # wide pill
-    return (int(w*0.25) + cx, int(h*0.55) + cy)
+    green = cv2.inRange(hsv, *EQUIP_GREEN)
+    cnts, _ = cv2.findContours(green, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    for c in cnts:
+        x, y, bw, bh = cv2.boundingRect(c)
+        if not (w*0.08 < bw < w*0.45 and 3 < bw/bh < 9): continue
+        if cv2.contourArea(c) < 0.85 * bw * bh: continue
+        inner = hsv[y:y+bh, x:x+bw]
+        text = ((inner[..., 1] < 40) & (inner[..., 2] > 220)).mean()
+        g = max(4, bh // 12)
+        rim = np.concatenate([hsv[max(0, y-g):y, x:x+bw].reshape(-1, 3),
+                              hsv[y+bh:y+bh+g, x:x+bw].reshape(-1, 3)])
+        if 0.06 < text < 0.4 and len(rim) and (rim[:, 2] < 90).mean() > 0.6:
+            return (x + bw//2, y + bh//2)
+    return None
+
+def find_menu_close(hsv):
+    # Red ">" tab on the left edge of the pet menu. SELL buttons are further right.
+    h, w = hsv.shape[:2]
+    x0, y0 = int(w*0.63), int(h*0.42)
+    roi = hsv[y0:int(h*0.58), x0:int(w*0.72)]
+    red = ((roi[..., 0] <= 8) | (roi[..., 0] >= 172)) & (roi[..., 1] > 130) & (roi[..., 2] > 150)
+    cnts, _ = cv2.findContours(red.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for c in cnts:
+        x, y, bw, bh = cv2.boundingRect(c)
+        if not (w*0.025 < bw < w*0.06 and 0.7 < bw/bh < 1.4): continue
+        if cv2.contourArea(c) > 0.75 * bw * bh:
+            return (x0 + x + bw//2, y0 + y + bh//2)
+    return None
 
 def find_paw_button(hsv):
     h, w = hsv.shape[:2]
@@ -245,21 +265,33 @@ def find_continue_prompt(hsv):
     return bool((bar[..., 2] < 60).mean() > 0.7 and white.mean() > 0.01)
 
 def find_orange_strip(hsv):
+    """Centre of the orange ledge: orange floor, white glow, then green grass."""
     h, w = hsv.shape[:2]
-    roi = hsv[int(h*0.55):int(h*0.95), :]
-    m = cv2.inRange(roi, *ORANGE_STRIP)
-    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((5, 25), np.uint8))
-    cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    best, best_a = None, 0
-    for c in cnts:
-        a = cv2.contourArea(c)
-        if a < 2000: continue
-        x, y, bw, bh = cv2.boundingRect(c)
-        if bh == 0: continue
-        if bw / bh < 3: continue                    # long horizontal strip
-        if a > best_a:
-            best_a = a; best = (x + bw//2, int(h*0.55) + y + bh//2)
-    return best
+    small = cv2.resize(hsv, (960, 540), interpolation=cv2.INTER_NEAREST)
+    orange = cv2.inRange(small, *ORANGE_STRIP) > 0
+    glow = (small[..., 1] < 110) & (small[..., 2] > 235)
+    grass = cv2.inRange(small, np.array([42, 140, 150]), np.array([65, 255, 255])) > 0
+    def above(m, near, far):
+        out = np.zeros_like(m)
+        for d in range(near, far, 2): out[d:] |= m[:-d]
+        return out
+    edge = glow & above(orange, 2, 14)
+    under = np.zeros_like(edge)
+    for d in range(2, 24, 2): under[:-d] |= grass[d:]
+    edge &= under
+    edge[:int(540*0.35)] = False                 # sky, signs and trees
+    edge[:, :70] = False                         # shop and index buttons
+    m = cv2.dilate(edge.astype(np.uint8), np.ones((15, 141), np.uint8))
+    n, labels = cv2.connectedComponents(m)       # joins pieces split by players
+    labels[~edge] = 0
+    sizes = np.bincount(labels.ravel(), minlength=n)[1:]
+    if not len(sizes) or sizes.max() < 60: return None
+    ys, xs = np.nonzero(labels == 1 + sizes.argmax())
+    left, right = np.percentile(xs, [2, 98])
+    if right - left < 80: return None
+    bend = np.abs(ys - np.polyval(np.polyfit(xs, ys, 1), xs))
+    if np.percentile(bend, 80) > 6: return None    # fences are scattered, the ledge is straight
+    return (int((left + right) / 2 * w/960), int(np.median(ys) * h/540))
 
 def scope_active(hsv):
     # The middle of each side is black only in the scope, not on reveal screens.
@@ -455,6 +487,33 @@ def _hold_w(on):
     elif not on and walk_held["on"]:
         kbd.release('w'); walk_held["on"] = False
 
+nav = {"seen": 0.0, "off": 0.0, "turns": 0}
+
+def turn_camera(direction, seconds):
+    k = KbKey.right if direction > 0 else KbKey.left
+    kbd.press(k); time.sleep(seconds); kbd.release(k)
+
+def walk_step(hsv, now):
+    """Walk onto the orange ledge, which opens the scope. Returns the phase."""
+    w = hsv.shape[1]
+    strip = find_orange_strip(hsv)
+    if strip:
+        off = strip[0] / w - 0.5
+        nav.update(seen=now, off=off, turns=0)
+        if abs(off) > 0.06: turn_camera(off, min(0.25, abs(off) * 0.6))
+        _hold_w(abs(off) < 0.3)
+        return "walk: to orange strip"
+    if now - nav["seen"] < 2.0 and abs(nav["off"]) < 0.3:
+        # The ledge slides under the character just before the scope opens.
+        _hold_w(True)
+        return "walk: stepping on"
+    nav["turns"] += 1
+    if nav["turns"] % 30 == 0:
+        _hold_w(True); time.sleep(0.8)           # full circle, nothing seen: move on
+    _hold_w(False)
+    turn_camera(nav["off"] or 1, 0.12)
+    return "search: looking for strip"
+
 aim = {"x": 0, "dir": 1, "row": 0, "seen": None}
 
 def scope_step(hsv, rarities):
@@ -488,7 +547,7 @@ def scope_step(hsv, rarities):
 
 def farm_worker():
     last_click_t = 0.0
-    need_equip = False
+    need_equip, paw_t = False, 0.0
     while not stop_flag.is_set():
         with state_lock:
             on = state["farm_on"]
@@ -528,7 +587,7 @@ def farm_worker():
 
         if cfg["sub_continue"] and find_continue_prompt(hsv):
             _hold_w(False)
-            if click_at((w//2, h//2), "continue"): need_equip = True
+            if click_at((w//2, h//2), "continue"): need_equip, paw_t = True, 0.0
             time.sleep(0.15); continue
         if cfg["sub_shoot"] and scope_active(hsv):
             phase, fired = scope_step(hsv, cfg["rarities"])
@@ -537,28 +596,28 @@ def farm_worker():
                 state["clicks"] += fired
             if fired: last_click_t = now
             time.sleep(1.0 if fired else 0.03); continue
-        if need_equip and cfg["sub_equip"]:
-            p = find_equip_best(hsv)
-            if p:
-                if click_at(p, "equip"): need_equip = False
+        equip = find_equip_best(hsv)
+        if need_equip and equip and cfg["sub_equip"]:
+            if click_at(equip, "equip"): need_equip = False
+            time.sleep(0.5); continue
+        if equip:
+            _hold_w(False)
+            close = find_menu_close(hsv)
+            if not (close and click_at(close, "closing pet menu")):
+                with state_lock: state["farm_phase"] = "waiting: close the pet menu"
+            time.sleep(0.8); continue
+        if need_equip and cfg["sub_paw"]:
+            if not paw_t:
+                paw = find_paw_button(hsv)
+                if paw and click_at(paw, "opening pet menu"): paw_t = now
                 time.sleep(0.15); continue
-        if need_equip and cfg["sub_paw"] and now - last_click_t > 2:
-            p = find_paw_button(hsv)
-            if p and click_at(p, "paw"): continue
+            if now - paw_t < 3:
+                time.sleep(0.1); continue
+            need_equip = False                       # menu never showed, do not click again
         if cfg["sub_walk"]:
-            strip = find_orange_strip(hsv)
-            if strip:
-                _hold_w(True)
-                cx = strip[0]
-                off = cx - w//2
-                if abs(off) > 80:
-                    k = KbKey.right if off > 0 else KbKey.left
-                    kbd.press(k); time.sleep(0.08); kbd.release(k)
-                with state_lock: state["farm_phase"] = "walk: forward"
-            else:
-                _hold_w(False)
-                kbd.press(KbKey.right); time.sleep(0.12); kbd.release(KbKey.right)
-                with state_lock: state["farm_phase"] = "search: turning right"
+            phase = walk_step(hsv, now)
+            with state_lock: state["farm_phase"] = phase
+            time.sleep(0.05); continue
         time.sleep(0.15)
 
 # ---------- UI ----------
