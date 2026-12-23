@@ -1,5 +1,6 @@
 import os
 import sys
+import base64
 import json
 import time
 import threading
@@ -238,6 +239,67 @@ def find_menu_close(hsv):
             return (x0 + x + bw//2, y0 + y + bh//2)
     return None
 
+def _word(name):
+    bits = np.unpackbits(np.frombuffer(base64.b64decode(word_shapes[name]), np.uint8))
+    return bits.reshape(16, 48).astype(np.float32)
+
+word_shapes = {
+    "SELL?": "AAyCAIAAPj/3AcA+fz/3AcB//z/nAcBn4DgHAcBj8DgHAcAjeDyHAcAHfj/HAcAeH7/HAcAcB7+HAcAMQ7gHAcAA47gHAcAA/7/nAcAAfz/3+f8APj/3/f8AAASBIEgA",
+    "YES": "IAAAAAAAcA8//4fw+A8//w/8fD8//x/8fH48ABw4Png8AB4AH3g+AB8AD/A/+A/4B+A//Af8B8A//AB+A8A+AAAfA8A8ABwfA8A//z8+A8A//5/8A8A//w/8AYAHnwIA",
+}
+
+def reads(hsv, name, cx, cy, bw, bh, angle):
+    """How well the white text in a tilted box matches a known word, up to 1."""
+    bw, bh = int(bw), int(bh)
+    turn = cv2.getRotationMatrix2D((cx, cy), angle, 1)
+    turn[0, 2] += bw/2 - cx; turn[1, 2] += bh/2 - cy
+    box = cv2.warpAffine(hsv, turn, (bw, bh), flags=cv2.INTER_NEAREST)
+    white = ((box[..., 1] < 70) & (box[..., 2] > 190)).astype(np.uint8)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(white)
+    small = np.flatnonzero(stats[:, cv2.CC_STAT_AREA] < bw * bh * 0.004)
+    white[np.isin(labels, small)] = 0
+    ys, xs = np.nonzero(white)
+    if len(ys) < 40: return 0.0, None
+    white = white[ys.min():ys.max()+1, xs.min():xs.max()+1]
+    if not 1.2 < white.shape[1] / white.shape[0] < 5: return 0.0, None
+    shape = (cv2.resize(white * 255, (48, 16), interpolation=cv2.INTER_AREA) > 127).astype(np.float32)
+    if shape.std() == 0: return 0.0, shape
+    return float(np.corrcoef(shape.ravel(), _word(name).ravel())[0, 1]), shape
+
+def find_sell_button(hsv):
+    """The big tilted red SELL? popup. Reads the word: other red buttons look alike."""
+    h, w = hsv.shape[:2]
+    red = ((hsv[..., 0] <= 8) | (hsv[..., 0] >= 172)) & (hsv[..., 1] > 120) & (hsv[..., 2] > 150)
+    cnts, _ = cv2.findContours(red.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for c in cnts:
+        (cx, cy), (a, b), angle = cv2.minAreaRect(c)
+        if a < b: a, b, angle = b, a, angle - 90
+        if angle < -45: angle += 180
+        if not (w*0.05 < a < w*0.25 and 2 < a/b < 4.5 and abs(angle) < 30): continue
+        if cv2.contourArea(cv2.convexHull(c)) < 0.85 * a * b: continue
+        if reads(hsv, "SELL?", cx, cy, a, b, angle)[0] > 0.6: return int(cx), int(cy)
+    return None
+
+def find_yes_button(hsv):
+    """The green YES tile. Its text splits the green into a strip above and one below."""
+    h, w = hsv.shape[:2]
+    green = cv2.inRange(hsv, np.array([40, 120, 130]), np.array([65, 255, 255]))
+    n, _, stats, _ = cv2.connectedComponentsWithStats(green)
+    strips = [st[:4] for st in stats[1:] if w*0.015 < st[2] < w*0.12 and st[3] < st[2] and st[4] > 100]
+    best, best_score = None, 0.6
+    for x, y, bw, bh in strips:
+        for x2, y2, bw2, bh2 in strips:
+            gap = y2 - (y + bh)
+            if not (-0.15*bw < gap < 0.7*bw and y2 > y and 0.7 < bw/bw2 < 1.4 and abs(x + bw/2 - x2 - bw2/2) < 0.25*bw): continue
+            left, right, bottom = min(x, x2), max(x + bw, x2 + bw2), y2 + bh2
+            tall = bottom - y
+            if not 0.6 < (right - left) / tall < 1.5: continue
+            cx, cy = (left + right) / 2, (y + bottom) / 2
+            for angle in range(-12, 13, 3):
+                score = reads(hsv, "YES", cx, cy, (right - left) * 1.15, tall * 0.8, angle)[0]
+                if score > best_score: best, best_score = (int(cx), int(cy)), score
+    return best
+
 def find_paw_button(hsv):
     h, w = hsv.shape[:2]
     orange = cv2.inRange(hsv, *PAW_ORANGE)
@@ -360,6 +422,7 @@ DEFAULT_CFG = {
     "sub_paw":      True,
     "sub_equip":    True,
     "sub_walk":     True,
+    "sub_sell":     True,
     "ignore_focus": False,
     "rarities":     ["Ancient", "Divine", "Ethereal", "Cosmic", "Eternal", "Ascended", "Infinite"],
 }
@@ -528,6 +591,14 @@ def turn_camera(direction, seconds):
     k = KbKey.right if direction > 0 else KbKey.left
     kbd.press(k); time.sleep(seconds); kbd.release(k)
 
+def reset_character():
+    """Roblox's own shortcut: menu, Reset Character, confirm."""
+    _hold_w(False)
+    if not roblox_focused(): return
+    for key, wait in ((KbKey.esc, 0.6), ("r", 0.5), (KbKey.enter, 0.5)):
+        kbd.press(key); time.sleep(0.06); kbd.release(key); time.sleep(wait)
+    nav.update(seen=0.0, off=0.0, turns=0, near=False)
+
 def walk_step(hsv, now):
     """Walk onto the orange ledge, which opens the scope. Returns the phase."""
     w = hsv.shape[1]
@@ -651,11 +722,12 @@ def scope_step(hsv, rarities, now):
 def farm_worker():
     last_click_t = 0.0
     need_equip, paw_t = False, 0.0
+    walk_t, caught_t, sell_t, sell_at = 0.0, 0.0, 0.0, None
     while not stop_flag.is_set():
         with state_lock:
             on = state["farm_on"]
         if not on:
-            _hold_w(False)
+            _hold_w(False); walk_t = 0.0
             with state_lock:
                 state["farm_phase"] = "idle"
                 state["focused"] = False
@@ -663,7 +735,7 @@ def farm_worker():
         focused = focus_roblox_window()
         with state_lock: state["focused"] = focused
         if not focused and not cfg.get("ignore_focus"):
-            _hold_w(False)
+            _hold_w(False); walk_t = 0.0
             with state_lock: state["farm_phase"] = "waiting: Roblox not open"
             time.sleep(0.4); continue
         shot, ox, oy = grab_frame()
@@ -688,16 +760,30 @@ def farm_worker():
             last_click_t = now
             return True
 
+        walk_from, walk_t = walk_t, 0.0
+        if cfg["sub_sell"] and now - caught_t < 30:      # only offered right after a catch
+            if now - sell_t < 6:
+                yes = find_yes_button(hsv)
+                if yes:
+                    if click_at(yes, "sell: yes"): sell_t, need_equip = 0.0, False
+                    time.sleep(0.4); continue
+            else:
+                sell = find_sell_button(hsv)
+                still = sell and sell_at and abs(sell[0]-sell_at[0]) + abs(sell[1]-sell_at[1]) < 40
+                sell_at = sell
+                if sell:
+                    if still and click_at(sell, "sell: worse animal"): sell_t, sell_at = now, None
+                    time.sleep(0.1); continue
         if cfg["sub_continue"] and find_continue_prompt(hsv):
             _hold_w(False)
-            if click_at((w//2, h//2), "continue"): need_equip, paw_t = True, 0.0
+            if click_at((w//2, h//2), "continue"): need_equip, paw_t, caught_t = True, 0.0, now
             time.sleep(0.15); continue
         if cfg["sub_shoot"] and scope_active(hsv):
             phase, fired = scope_step(hsv, cfg["rarities"], now)
             with state_lock:
                 state["farm_phase"] = phase
                 state["clicks"] += fired
-            if fired: last_click_t = now
+            if fired: last_click_t = caught_t = now
             time.sleep(0.6 if fired else 0.005); continue
         equip = find_equip_best(hsv)
         if need_equip and equip and cfg["sub_equip"]:
@@ -718,6 +804,12 @@ def farm_worker():
                 time.sleep(0.1); continue
             need_equip = False                       # menu never showed, do not click again
         if cfg["sub_walk"]:
+            walk_t = walk_from or now
+            if now - walk_t > 15:
+                with state_lock: state["farm_phase"] = "stuck: resetting character"
+                reset_character()
+                walk_t = 0.0
+                time.sleep(5); continue
             phase = walk_step(hsv, now)
             with state_lock: state["farm_phase"] = phase
             time.sleep(0.05); continue
@@ -840,7 +932,8 @@ class App(ctk.CTk):
                            ("sub_shoot","Shoot rarities in scope"),
                            ("sub_continue","Click to Continue / Skip"),
                            ("sub_paw","Click paw button"),
-                           ("sub_equip","Click Equip Best")]:
+                           ("sub_equip","Click Equip Best"),
+                           ("sub_sell","Sell when SELL? pops up")]:
             v = ctk.BooleanVar(value=cfg[key])
             self.sub_vars[key] = v
             ctk.CTkCheckBox(box, text=label, variable=v,
