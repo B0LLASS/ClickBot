@@ -460,6 +460,11 @@ def scope_range(hsv):
 
 def max_range_height(hsv):
     """How far down the view the red MAX RANGE sign sits (0 to 1), or None."""
+    spot = find_sign(hsv)
+    return spot[1] if spot else None
+
+def find_sign(hsv):
+    """Middle of the red MAX RANGE sign as parts of the view (x, y), or None."""
     hsv = cv2.resize(hsv, (1920, hsv.shape[0] * 1920 // hsv.shape[1]), interpolation=cv2.INTER_NEAREST)
     h, w = hsv.shape[:2]
     x0 = int(w*0.27)
@@ -470,7 +475,7 @@ def max_range_height(hsv):
     n, _, stats, _ = cv2.connectedComponentsWithStats(m)
     for x, y, bw, bh, area in stats[1:]:
         if w*0.09 < bw < w*0.2 and 4 < bw/bh < 16 and area > 0.35 * bw * bh:
-            return (y + bh/2) / h
+            return (x0 + x + bw/2) / w, (y + bh/2) / h
     return None
 
 WORLD_SHAPES = {     # game font, 20 rows high, in unlock order
@@ -933,8 +938,38 @@ def walk_step(hsv, now):
     turn(0.12 if (known or nav["off"] or 1) > 0 else -0.12)
     return "search: looking for strip"
 
-sign_heights = (0.40, 0.36, 0.32)   # where to hold the MAX RANGE sign; smaller aims lower
-look_points = (0.0, 0.3, -0.3)      # where to look, in scope widths from the start
+look_sides = (0.0, 0.16, -0.16, 0.32, -0.32)   # where to look, in view heights beside the sign
+look_depths = (0.25, 0.55, 0.05)               # how deep into the world, from the range wall
+
+class AimMemory:
+    """What was learned about aiming: mouse sensitivity, and where animals were met."""
+    def __init__(self, path):
+        self.path, self.data = path, {"gain": None, "met": []}
+        try:
+            with open(path, encoding="utf-8") as f: self.data.update(json.load(f))
+        except Exception: pass
+
+    def moved(self, seen, sent):
+        """Compare how far the sign moved with how far the mouse was sent. Returns the better gain."""
+        real = (seen[0]*sent[0] + seen[1]*sent[1]) / max(1e-6, sent[0]**2 + sent[1]**2)
+        side = abs(seen[0]*sent[1] - seen[1]*sent[0]) / max(1e-6, sent[0]**2 + sent[1]**2)
+        if not 0.05 < real < 20 or side > 0.35 * real: return None      # not the same sign
+        hunt["gain"] = 0.4 * hunt["gain"] + 0.6 * real
+        self.data["gain"] = round(hunt["gain"], 4)
+        return hunt["gain"]
+
+    def met(self, x, y):
+        """An animal of the right world was read here, measured from the sign in view heights."""
+        self.data["met"] = (self.data["met"] + [[round(x, 3), round(y, 3)]])[-60:]
+        self.save()
+
+    def save(self):
+        try:
+            with open(self.path, "w", encoding="utf-8") as f: json.dump(self.data, f)
+        except OSError: pass
+
+aim = AimMemory(os.path.join(HERE, "aim.json"))
+
 scope_side = 360
 
 def new_hunt():
@@ -942,9 +977,43 @@ def new_hunt():
             "pos": [0.0, 0.0], "targets": [], "look": 0, "seen": None, "shots": 0, "skip": 0.0,
             "travel": "up", "world": None, "since": 0.0, "last": 0.0, "knob": 0.0,
             "glide": None, "sign": None, "floor": None, "feet": None, "tries": 0,
-            "hold": 0.0, "want": None, "came": 0.0}
+            "hold": 0.0, "want": None, "came": 0.0,
+            "side": None, "from": None, "sent": [0.0, 0.0], "shown": 0, "pic": 0.0,
+            "checked": [], "blind": 0, "fresh": True, "stale": 0}
 
 hunt = new_hunt()
+
+def on_animal(hsv):
+    """False when there is bare floor right under the crosshair: the aim landed beside the animal."""
+    feet = find_feet(hsv)
+    return feet is None or feet > 0.505
+
+def mark_checked(now, keep, h):
+    """The animal under the crosshair was looked at: leave it alone for a while."""
+    x, y = hunt["pos"]
+    near = 0.06 * h
+    hunt["checked"] = [c for c in hunt["checked"] if now < c["until"]
+                       and not (abs(c["x"] - x) < near and abs(c["y"] - y) < near)][-20:]
+    hunt["checked"].append({"x": x, "y": y, "at": now, "until": now + keep})
+
+def not_checked(animals, now, h):
+    """Drop the animals that were looked at already.
+
+    Animals walk, so each remembered one claims the closest animal it could have become,
+    and only that one. Its place is then updated, which follows it around."""
+    hunt["checked"] = [c for c in hunt["checked"] if now < c["until"]]
+    pairs = []
+    for i, c in enumerate(hunt["checked"]):
+        reach = min(0.2, 0.05 + 0.1 * (now - c["at"])) * h
+        for j, a in enumerate(animals):
+            if abs(a[0] - c["x"]) < reach and abs(a[1] - c["y"]) < 0.07 * h:
+                pairs.append((abs(a[0] - c["x"]) + abs(a[1] - c["y"]), i, j))
+    old, used = set(), set()
+    for _, i, j in sorted(pairs):
+        if i in used or j in old: continue
+        used.add(i); old.add(j)
+        hunt["checked"][i].update(x=animals[j][0], y=animals[j][1], at=now)
+    return [a for j, a in enumerate(animals) if j not in old]
 
 def scope_view(hsv):
     """Brightness of the square inside the scope, plus real pixels per view pixel."""
@@ -969,6 +1038,34 @@ def moving_animals(before, after, scale):
 def scope_move(dx, dy):
     """Start a smooth glide by this many real screen pixels."""
     hunt["glide"] = [dx, dy]
+    # Remember where the sign is now, to check afterwards how far the view really moved.
+    hunt["from"] = (hunt["side"], hunt["sign"]) if hunt["shown"] >= 1 else None
+    hunt["sent"] = [0.0, 0.0]
+
+def look_target():
+    """Next place to look, measured from the sign in view heights (right, down)."""
+    n = hunt["look"]
+    top, bottom = (hunt["floor"][2], hunt["floor"][3]) if hunt["floor"] else (0.08, 0.30)
+    known = aim.data["met"]
+    if n % 3 == 2 and len(known) >= 5:           # every third look: where animals were met before
+        x, y = random.choice(known)
+    else:
+        n -= n // 3 if len(known) >= 5 else 0
+        x = look_sides[n % len(look_sides)]
+        # Animals are taller than the floor strip they stand on, so aim above their feet.
+        y = top + (bottom - top) * look_depths[n // len(look_sides) % len(look_depths)] - 0.035
+    return x, float(np.clip(y, 0.04, 0.16))
+
+def save_aim_picture(hsv, now, text):
+    """Keep the last 30 small pictures of the hunt, so bad aiming can be looked at later."""
+    if now - hunt["pic"] < 1.0: return
+    hunt["pic"] = now
+    folder = os.path.join(HERE, "debug")
+    os.makedirs(folder, exist_ok=True)
+    img = cv2.cvtColor(cv2.resize(hsv, (960, hsv.shape[0] * 960 // hsv.shape[1])), cv2.COLOR_HSV2BGR)
+    cv2.putText(img, text, (10, img.shape[0] - 10), 0, 0.45, (0, 255, 255), 1)
+    cv2.imwrite(os.path.join(folder, f"aim_{skips['pics'] % 30:02d}.jpg"), img, [cv2.IMWRITE_JPEG_QUALITY, 70])
+    skips["pics"] += 1
 
 def glide_step(height):
     """A few small mouse steps of the glide: quick at first, easing to a stop.
@@ -984,7 +1081,9 @@ def glide_step(height):
             return False
         if k: time.sleep(0.004)
         hid_move(mx, my)
+        hunt["sent"][0] += mx; hunt["sent"][1] += my
         mx, my = mx * hunt["gain"], my * hunt["gain"]
+        if hunt["side"] is not None: hunt["side"] -= mx / height
         hunt["pos"][0] += mx; hunt["pos"][1] += my
         if hunt["sign"] is not None: hunt["sign"] -= my / height
         hunt["glide"] = [dx - mx, dy - my]
@@ -1092,7 +1191,7 @@ def why_not(hsv):
     if feet >= base + hunt["floor"][3]: return "in a nearer world"
     return None if feet_ok(hsv, hsv.shape[1] / 2, feet) else "wrong floor colour"
 
-skips = {"n": 0}
+skips = {"n": 0, "pics": 0}
 
 def save_skip(hsv, name, why):
     """Keep the last few pictures of a ticked rarity that was passed over, with the reason."""
@@ -1119,8 +1218,15 @@ def scope_step(hsv, rarities, now, worlds=()):
     h = hsv.shape[0]
     label = f"scope: checking {hunt['world'] or 'animals'}"
 
-    sign = max_range_height(hsv) if hunt["glide"] is None else None
-    if sign is not None: hunt["sign"] = sign
+    sign = find_sign(hsv) if hunt["glide"] is None else None
+    if sign:
+        side, down = (sign[0] - 0.5) * hsv.shape[1] / h, sign[1]
+        if hunt["from"] and hunt["from"][0] is not None and np.hypot(*hunt["sent"]) > 25:
+            if aim.moved(((hunt["from"][0] - side) * h, (hunt["from"][1] - down) * h), hunt["sent"]) is None:
+                hunt["shown"] = 0
+        hunt.update(sign=down, side=side, shown=hunt["shown"] + 1, blind=0)
+    elif hunt["glide"] is None: hunt["shown"] = 0
+    if hunt["glide"] is None: hunt["from"] = None
     ready = now >= hunt["skip"] and hunt["mode"] not in ("probe", "measure")
     seen = find_rarity(hsv, RARITY_SHAPES) if ready else None
     if seen in rarities:
@@ -1133,6 +1239,7 @@ def scope_step(hsv, rarities, now, worlds=()):
             if hunt["seen"] == seen:
                 hunt.update(seen=None, hold=0.0)
                 hunt["shots"] += 1
+                if hunt["sign"] is not None and hunt["side"] is not None: aim.met(-hunt["side"], 0.5 - hunt["sign"])
                 if hunt["shots"] >= 3:           # shots are not landing, try another animal
                     hunt.update(shots=0, skip=now + 1.0, mode="look", targets=[], feet=None)
                 hid_lclick()
@@ -1149,14 +1256,21 @@ def scope_step(hsv, rarities, now, worlds=()):
         hunt.update(hold=0.0, seen=None)
         # Not a wanted one: next animal. Only after arriving at one, never while still searching,
         # or a label that is always up would stop the search. The game shows a new label a bit late.
-        if hunt["mode"] in ("visit", "follow") and hunt["glide"] is None and now >= hunt["came"] + 0.15:
-            hunt.update(mode="visit", tries=9)
+        if hunt["mode"] in ("visit", "follow") and hunt["glide"] is None and now >= hunt["came"] + 0.15 and hunt["tries"] < 9 and on_animal(hsv):
+            if hunt["sign"] is not None and hunt["side"] is not None and why_not(hsv) is None:
+                aim.met(-hunt["side"], 0.5 - hunt["sign"])
+            mark_checked(now, 6.0, h)
+            hunt.update(mode="visit", tries=9, feet=None, targets=not_checked(hunt["targets"], now, h))
     elif hunt["hold"] and now - hunt["hold"] > 1.5:
         hunt.update(hold=0.0, seen=None)
     if hunt["glide"]:
         if glide_step(h): return label, False
-        hunt.update(wait=now + 0.05, came=now)
+        hunt["wait"] = now + 0.05
+        if hunt["fresh"]: hunt.update(came=now, fresh=False)     # once per animal, not on every small follow
     if now < hunt["wait"]: return label, False
+    if hunt["hold"] and seen in rarities and hunt["mode"] in ("point", "look", "spot"):
+        hunt["mode"] = "visit"                   # a picked one is right here, do not look elsewhere
+        return f"locking on:{seen}", False
     view, scale = scope_view(hsv)
     mode = hunt["mode"]
     if mode == "probe":
@@ -1167,23 +1281,30 @@ def scope_step(hsv, rarities, now, worlds=()):
         window = cv2.createHanningWindow((scope_side, scope_side), cv2.CV_32F)
         (dx, _), sure = cv2.phaseCorrelate(np.float32(hunt["still"]), np.float32(view), window)
         moved = abs(dx) * scale
-        if moved > 6 and sure > 0.05:
+        if aim.data["gain"]:                     # known from before, only the position is needed
+            hunt.update(gain=aim.data["gain"], pos=[aim.data["gain"] * hunt["probe"], 0.0], mode="point")
+        elif moved > 6 and sure > 0.05:
             hunt.update(gain=moved / hunt["probe"], pos=[moved, 0.0], mode="point")
         elif hunt["probe"] < 200:
             hunt.update(probe=hunt["probe"] * 2, mode="probe")
         else:
             hunt.update(gain=1.0, mode="point")
     elif mode == "point":
-        x = look_points[hunt["look"] % len(look_points)] * scope_side * scale - hunt["pos"][0]
-        turn = hunt["look"] // len(look_points) % len(sign_heights)
+        n = hunt["look"]
+        hunt["blind"] += hunt["shown"] == 0
+        if hunt["blind"] > 6: hunt.update(sign=None, side=None)       # looked right at it and it was not there
         if hunt["travel"] == "there":            # no wall here, look slightly down into the world
-            y = (0.03, 0.07, 0.11)[turn] * h - hunt["pos"][1]
-        elif hunt["sign"] is not None:
-            y = (hunt["sign"] - sign_heights[turn]) * h
-        else:                                    # sign not found yet, look around for it
-            y = (0.0, 0.10, -0.10)[hunt["look"] % 3] * h - hunt["pos"][1]
-            x = -hunt["pos"][0]
-        scope_move(x, float(np.clip(y, -0.25*h, 0.25*h)))
+            x = look_sides[n % len(look_sides)] * h - hunt["pos"][0]
+            y = (0.03, 0.07, 0.11)[n // len(look_sides) % 3] * h - hunt["pos"][1]
+        elif hunt["sign"] is not None and hunt["side"] is not None:
+            # The sign was off screen for a few looks: go back under it to be sure where it is.
+            right, down = look_target() if hunt["blind"] < 4 else (0.0, 0.10)
+            x, y = (hunt["side"] + right) * h, (hunt["sign"] + down - 0.5) * h
+        else:                                    # sign not found yet, look around for it, up first
+            x = (0.0, 0.15, -0.15, 0.0)[n % 4] * h - hunt["pos"][0]
+            y = (0.0, -0.08, -0.16, 0.08)[n % 4] * h - hunt["pos"][1]
+        save_aim_picture(hsv, now, f"look {n} sign {hunt['sign']} side {hunt['side']} floor {hunt['floor']} gain {hunt['gain']:.2f}")
+        scope_move(float(np.clip(x, -0.7*h, 0.7*h)), float(np.clip(y, -0.25*h, 0.25*h)))
         hunt.update(look=hunt["look"] + 1, mode="look", feet=None)
     elif mode == "look":
         update_floor(hsv, worlds)
@@ -1194,7 +1315,12 @@ def scope_step(hsv, rarities, now, worlds=()):
         for a, b, feet in moving_animals(hunt["still"], view, scale):
             if feet_ok(hsv, hsv.shape[1]/2 + a, 0.5 + feet/h):
                 good.append((x + a, y + b, (feet - b) / h))
-        hunt.update(targets=good, mode="visit")
+        fresh = not_checked(good, now, h)
+        hunt["stale"] = hunt["stale"] + 1 if good and not fresh else 0
+        if hunt["stale"] >= 2:                   # all of them checked, twice in a row: do not trust that
+            fresh = good
+            hunt.update(checked=[], stale=0)
+        hunt.update(targets=fresh, mode="visit", feet=None)
     if hunt["mode"] == "visit" and hunt["feet"] is not None and hunt["tries"] < 3:
         # Arrived but no label yet: it walked on, so see where it went and follow.
         hunt.update(still=view, mode="follow", wait=now + 0.06)
@@ -1210,12 +1336,13 @@ def scope_step(hsv, rarities, now, worlds=()):
             if abs(a) + abs(b) > 0.01*h: scope_move(a, b)
             return label, False
         hunt["tries"] = 9
+        if on_animal(hsv): mark_checked(now, 1.5, h)      # nothing to read here, come back later
     if hunt["mode"] == "visit":
         if not hunt["targets"]:
             hunt["mode"] = "point"
         else:
             x, y, hunt["feet"] = hunt["targets"].pop(0)
-            hunt["tries"] = 0
+            hunt.update(tries=0, fresh=True)
             scope_move(x - hunt["pos"][0], y - hunt["pos"][1])
     return label, False
 
