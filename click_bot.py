@@ -646,7 +646,6 @@ WARN      = "#ff9f0a"
 DANGER    = "#ff453a"
 MUTED     = "#8e8e93"
 TEXT      = "#f2f2f7"
-TRAFFIC   = ("#ff5f57", "#febc2e", "#28c940")
 UI_FONT   = "Segoe UI"
 MONO_FONT = "Consolas"
 
@@ -664,13 +663,8 @@ class App(ctk.CTk):
         # title bar: traffic lights + name + status pill
         header = ctk.CTkFrame(self, fg_color=BG, corner_radius=0, height=38)
         header.pack(fill="x", padx=12, pady=(10, 4))
-        lights = ctk.CTkFrame(header, fg_color=BG)
-        lights.pack(side="left")
-        for c in TRAFFIC:
-            ctk.CTkLabel(lights, text="", fg_color=c, corner_radius=8,
-                         width=14, height=14).pack(side="left", padx=3)
         ctk.CTkLabel(header, text="Cheating Chuds",
-                     font=F(14, "bold"), text_color=TEXT).pack(side="left", padx=12)
+                     font=F(14, "bold"), text_color=TEXT).pack(side="left", padx=4)
         self.status_pill = ctk.CTkLabel(header, text="  idle  ",
                                         fg_color=PILL, corner_radius=12,
                                         text_color=TEXT, font=F(11, "bold"))
