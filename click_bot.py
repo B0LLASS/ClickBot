@@ -132,22 +132,6 @@ def focus_roblox_window():
     return roblox_focused()
 
 # ---------- vision ----------
-RARITY_RANGES = {
-    "Common":    (np.array([0, 0, 200]),    np.array([180, 30, 255])),   # white/gray
-    "Uncommon":  (np.array([40, 150, 150]), np.array([75, 255, 255])),   # green
-    "Rare":      (np.array([95, 180, 180]), np.array([115, 255, 255])),  # blue
-    "Epic":      (np.array([125, 150, 150]), np.array([150, 255, 255])), # purple
-    "Legendary": (np.array([20, 180, 200]), np.array([35, 255, 255])),   # yellow/gold
-    "Mythic":    (np.array([0, 180, 180]),  np.array([10, 255, 255])),   # red
-    "Secret":    (np.array([0, 0, 0]),      np.array([0, 0, 0])),        # rainbow, skip
-    "Ancient":   (np.array([13, 75, 150]), np.array([22, 200, 235])),    # tan
-    "Divine":    (np.array([155, 45, 190]), np.array([168, 140, 255])),  # pink
-    "Ethereal":  (np.array([128, 55, 190]), np.array([137, 135, 255])),  # lavender
-    "Cosmic":    (np.array([80, 150, 180]), np.array([95, 255, 255])),   # cyan/teal
-    "Eternal":   (np.array([110, 180, 150]), np.array([125, 255, 255])), # deep blue
-    "Ascended":  (np.array([85, 50, 220]),  np.array([105, 180, 255])),  # ice blue
-    "Infinite":  (np.array([170, 180, 100]), np.array([180, 255, 200])), # dark red
-}
 ORANGE_STRIP = (np.array([13, 120, 195]), np.array([26, 255, 255]))
 EQUIP_GREEN  = (np.array([42, 110, 150]), np.array([62, 255, 255]))
 PAW_ORANGE   = (np.array([15, 160, 200]), np.array([30, 255, 255]))
@@ -456,39 +440,140 @@ def read_world(hsv):
             if score > best_score: best, best_score = name, score
     return best
 
-def floor_hue(hsv, top, bottom):
-    """Main floor colour between two heights (0 to 1), or None if there is no clear one."""
+def floor_rows(hsv, top, bottom):
+    """Usual colour of each 1% high row of floor, as rows of (hue, saturation, value)."""
     h, w = hsv.shape[:2]
-    band = hsv[int(h*top):int(h*bottom), int(w*0.34):int(w*0.66)].reshape(-1, 3)
-    hues = band[(band[:, 1] > 60) & (band[:, 2] > 60)][:, 0]
-    if len(hues) < 0.3 * max(1, len(band)): return None
-    count = np.bincount(hues, minlength=180)
-    near = sum(np.roll(count, k) for k in range(-4, 5))
-    best = int(near.argmax())
-    return best if near[best] > 0.35 * len(band) else None
+    rows = []
+    for y in np.arange(top, min(bottom, 0.80), 0.01):
+        band = hsv[int(h*y):int(h*(y+0.01)), int(w*0.36):int(w*0.64):3].reshape(-1, 3)
+        rows.append(np.median(band, axis=0) if len(band) else np.zeros(3))
+    return np.array(rows, dtype=float).reshape(-1, 3)
 
-def on_floor(patch, hue):
-    """Share of a patch that has this floor colour."""
+def colour_steps(rows):
+    """How sharply the colour changes between rows two apart: hue counts most."""
+    a, b = rows[:-2], rows[2:]
+    hue = np.abs((a[:, 0] - b[:, 0] + 90) % 180 - 90)
+    return hue * 4 + np.abs(a[:, 1] - b[:, 1]) + 0.5 * np.abs(a[:, 2] - b[:, 2])
+
+def find_floor(hsv, sign):
+    """The farthest floor that can be hit: (hue, saturation, top, bottom), or None.
+
+    Top is where the range wall meets the floor and bottom is where the next, nearer
+    world begins. Both are measured down from the MAX RANGE sign."""
+    if sign is None:                             # no wall: the floor just below the crosshair
+        start, top = 0.54, -1.0
+    else:
+        near_sign = colour_steps(floor_rows(hsv, sign + 0.05, sign + 0.15))
+        if len(near_sign) < 4 or near_sign.max() < 40: return None
+        edge = int(np.flatnonzero(near_sign > 0.5 * near_sign.max())[0])
+        while edge + 1 < len(near_sign) and near_sign[edge + 1] > near_sign[edge]: edge += 1
+        start = sign + 0.05 + 0.01 * (edge + 2)
+        top = start - 0.01 - sign
+    rows = floor_rows(hsv, start, 0.80)
+    first = 0
+    while len(rows) - first >= 3:
+        hue, sat = [float(np.median(rows[first:first+3, k])) for k in (0, 1)]
+        end = len(rows)
+        for k in range(first + 2, len(rows)):
+            off = abs((rows[k, 0] - hue + 90) % 180 - 90)
+            if off > 9 or rows[k, 1] - rows[k-2, 1] > 35:    # a floor fades paler, a rise is a new world
+                end = k
+                break
+        if end - first >= 3:
+            if sat < 40: return None
+            if first: top = start + 0.01 * first - (sign or 0.0)
+            bottom = 1.0 if end == len(rows) else start + 0.01 * (end - 1) - (sign or 0.0)
+            return hue, sat, top, bottom
+        first = end if end > first + 2 else first + 1        # only the border line between two worlds
+    return None
+
+FLOOR_LOOKS = {              # hue and saturation limits of floors that look alike
+    "Kingdom": (80, 95, 185, 255),
+    "Myth":    (80, 95, 40, 184),
+}
+
+def right_look(floor, world):
+    low, high, pale, strong = FLOOR_LOOKS.get(world, (0, 180, 0, 255))
+    return low <= floor[0] <= high and pale <= floor[1] <= strong
+
+def on_floor(patch, floor):
+    """Share of a patch that has this floor's colour."""
     if patch.size == 0: return 0.0
-    off = np.abs((patch[..., 0].astype(int) - hue + 90) % 180 - 90)
-    return float(((off <= 7) & (patch[..., 1] > 60)).mean())
+    off = np.abs((patch[..., 0].astype(int) - floor[0] + 90) % 180 - 90)
+    return float(((off <= 7) & (np.abs(patch[..., 1].astype(int) - floor[1]) <= 45)).mean())
+
+RARITY_SHAPES = {    # game font, capital letters 28 rows high
+    "Common": (30, 185, "AB/gAAf8AA8AAA+B4AAB8AA/4AB4AA8Af/4AD/+AD+AAD+H8AAH8AH/8AH8AH8B//8Af//AH8AAP8P4AAf4A//+AP4AP4P//8B///AP8AAf4f4AA/wD//+Af4Afw///4H///Af8AB/w/4AD/gP//+A/4A/j///wf///A/8AH/h/4AP/A///+B/4B/P///h////B/4Af/D/wA/+D///+D/wD+f+B+D/wf+D/4A/+H/wB/8H/g/8H/wH9/wA4P+AP+H/4D/8P/wH/4f8Af8P/wP7/AAAf4AP8P/4P/4f/wf/w/wAf4f/gf/8AAA/gAP8f/w//w//h//h/AAf4//g//4AAD/AAf4//x//h//j//H+AA/x//h//gAAH8AAfx//3//D//v/+P4AA/j//j//AAAP4AA/j///7+H///38fwAB/H//H/+AAAfwAB/H9//38P7//v4/gAD+P7/P/8AAA/gAD+P5//P4fz/+fx/AAH8fz/f/4AAB/AAH8fz/8fw/n/4/j+AAP4/n///4AAD/AAP4/j/4/h/H/x/H+AAfx/H///wAAH+AA/x/D/h/D+H/D+P8AB/j+H/+/wAAH8AB/D+D+D+H8H8H8P4AD+H8H/9/gAQP8AH+H8H4H8P4PwP4f4AP8P4P/7/wDwf8Af8P4DgP4fwHAfw/4A/4fwP/z/4fwf+D/wfwAAfw/gAA/g/8H/g/gP/j///w////A/gAA/h/AAB/B///+B/AP/H///g///+B/AAB/D+AAD+B///8D+Af+H///A///4D+AAD+H8AAH8B///wH8Af8D//8A///gH8AAH8P4AAP4B///AP4Af4D//wA//+AP4AAP4fwAAfwB//8AfwAfwB/+AAf/wAfgAAPw/AAAfgA//gA/AA/gAfwAAH+AAEAAAEAIAAAIAAP8AAYAAcA=="),
+    "Uncommon": (30, 242, "fAAPg+AAeAAP+AAB/gAHwAADwPgAAHgAD/AAPgAHv4AH8fwAPwAP/4AD//AD+AAB+H8AAD8AH/+AH8AD/+AB/H+AD+AP//gB//4A/wAA/x/gAB/gD//wB/gA//gAfx/wA/gH//8B///gP+AAf8f8AA/4D///Af8AP/4AH8f8AP4H///g///8D/gAP/H/AAf+B///4H/AD/+AB/H/gD+B///4P///A/8AD/x/4AH/gf//+B/4A//gAfx/8A/g///8H///4P/gB/8f/AD/4P///wf/AP/4AH8f/gP4f/B/D/wP/D/8A//H/4B/+H/gf+H/4D/+AB/H/4D+H/AHg/4B/w//Af/x/+A//h/wD/h/+A//gAfx//A/j/gAAf8AP+P/4H/8f/wP/4/4Af8f/wP/4AH8f/4P4/wAAH+AB/j//D//H/+H/+P8AD/H/+D/+AB/H/+D+P4AAB/AAP4//5//x//z//j+AAfx//g//gAfx//w/j+AAAfwAD+P/+//8f/9//4/gAH8f/8P/4AH8f/+P5/gAAH8AA/z+//9/H9//7+P4AB/n//j/+AB/H9/z+f4AAD/AAP8/n/+fx/P/8/n+AAf5/f8//gAfx/P8/n+AAA/wAD/P5//H8fz/+P5/gAH+fz/P/4AH8fx//4/gAAH8AA/j+P/x/H8f/j+P4AB/H8f//+AB/H8P/+P4AAB/AAP4/h/4fx/D/w/j+AAfx/D///wA/x/D//j+AAAfwAD+P4f8H8fw/4P4/gAH8fw///8AP8fwf/4/wAAH+AB/j+D/B/H8H+D+P8AD/H8H/9/gH+H8D/+H+AAB/wA/4/gfgfx/A/A/j/gB/x/A//f4B/h/Af/h/wB4P+Af8P4DwH8fwHgP4f8A/4fwH/z/h/4fwH/4f/j/D/4f/D+AAB/H8AAD+H/w/+H8B/8///8H8A/+D///wf///g/gAAfx/AAA/g////B/AP/H//+B/AH/gf//+D///wP4AAH8fwAAP4H///gfwB/x///gfwA/4D///gf//4D+AAB/H8AAD+A///wH8AP8P//wH8AP+Af//wD//8A/gAAfx/AAA/gH//4B/AD/B//4B/AB/gD//4Af/+AP4AAH8fwAAP4A//8AfwAfwH/4APwAPwAP/4AB//AB+AAB+D8AAD8AD/+AD8AD8Af4AAwAAwAAfwAAH+AAEAAACAIAAAEAAP8AAMAAMA="),
+    "Rare": (30, 104, "f/4AAAcAAH/8AD///P//gAAPwAD//4B///7//+AAH8AA///Af//////wAB/gAP//8H//////+AA/4AD///B///////wAP/AA///4f//////8AH/wAP///H///v4H/AB/+AD+B/x/AAD+Af4A//gA/gP8fwAA/gH+AP/8AP4B/H8AAP4A/gD//AD+Afx/AAD+AP4B//4A/gH8f//A/gH+Af/+AP4B/H//4P4D/gP8/wD+A/x//+D///wD/P8A///8f//g///8B/j/AP//+H//4P//+Af4f4D///h//+D///gP//+A///wf//g///wD///wP//8H8AAP//8B///8D///B/AAD///gf///g///wfwAA/wf4P///4P4H+H8AAP4D/D////D+B/h///z+A/x/gA/w/gP8f//+/gH+f4AH+P4D/H////4B/v8AB/j+Afx////+AP7/AAP8/gH+f////gD+/gAD+P4A/H///34A/H4AAfD8APx///4QADAcAADgMABwH//4"),
+    "Epic": (30, 86, "f//8H/8AD4AA/wP///j//4B/AB//j///4///AfwA//+///+P//4H8A///////j///B/Af//////4///4fwP//////8P//+H8H////4AAD+B/x/B/4H7+AAA/gP8fw/4Ac/gAAP4B/H8P8AAP4AAD+Afx/H+AAD//4A/gH8fx/gAA///AP4B/H8fwAAP//4D+A/x/H8AAD//+A///8fx/AAA///gP//+H8fwAAP//wD///h/H8AAD//8A///wfx/gAA/wAAP//4H8f4AAP4AAD//8B/D/AAD+AAA//8Afw/wAI/gAAP4AAH8P/APP//+D+AAB/B/8P7///4/gAAfwP//////+P4AAH8D///////j+AAB/Af//////4/gAAfwB//+///+P4AAH8AP//H///j8AAA/AA//Af//gMAAADAAB/AA="),
+    "Legendary": (30, 241, "AAAAAAAAAA/gAAAAAAAAAAAAAAAAAAAAAAAAMAAcPwAAf//+AD/+Af//+H4AH4P/+AAAB4AA//8AfAAfP4AAP///AH//gP///H8AD+P//wAAB+AAf//gfwAP38AAH///wH//8H///z/AB/H//+AAB/AAP//4P4AP/+AAD///4H//+D///5/wA/j///gAA/wAH//+H+AP//AAB///4H///h///4/8Afx///4AA/4AD///j/gH+/gAA///8H///g///8f+AP4///+AAf+AB///w/wH/fwAAf//8H/4/wf//8P/gH8f///gAf/AA///8f8D/P4AAP4AAD/gHwP4AAH/4D+P4D/wAP/wAfwH+H/D/H8AAH8AAD/gAAH8AAD/+B/H8Af8AP/4AP4B/B/j/j+AAD+AAB/gAAD+AAB//A/j+AH+AH/+AH8A/g/5/h/AAB/AAA/gAAB/AAA//wfx/AD/AH//AD+AfwP9/g/gAA//+AfwH/g//+Af/8P4/gA/gD//wB/AP4D//wfwAAf//gP4H/4f//gP//H8fwAf4D/f4A/gP8B//wP4AAP//wP8D/8P//wH9/j+P4AP8B/n+AfwP+Af/wH8AAH//4H+B//H//4D+f5/H8AH+B/j/AP///AH/4D+AAD//8B/A//j//8B/P+/j+AD/A/w/wH///AD/4B/AAB//+A/gf/x//+A/j//x/AB/g/4f4D///AA/4A/gAA//+AfwAf4//+Afw//4/gA/gf//+B///gAP8AfwAAfwAAP8AP8fwAAP4P/8fwA/wf///A///wAH8AP4AAP4AAH/AH+P4AAH8D/+P4A/4P///wf//4AD+AH8AAH8AAB/wD/H8AAD+B//H8A/4P///4P//+AB/AD+AAD+AAA/8B/j+AAB/Af/j+B/8H///+H8D/AA/gB/AAB///4P///x///4/gH/x///8H////D+A/gAfwA///w///8D///4///8fwB/4///8D/AA/x/Af4AP4Af//8f///B///4f///P4A/8f//+B/AAf4/gP8AH8AP//+P///gf//8P///n8AP+P//8B/gAH8fwD/AD+AH///H///wD//8H///z+AD/H//8A/wAD+P4B/gB/AD///j///wA//4D///x/AA/j//8APwAA/H4AfgA/gA///g///4AH/wA///4fAAfg//wADwAAfB8APgAPgAA=="),
+    "Mythic": (30, 154, "fAAAPA8AA8P///+HgAHgeAAP+D+AAB+H4AH4////8/AA/D8AD/+P8AAP8/wAfz////z+AH8P4A//+/4AB/z/AD/P////P4Afw/gH////gAP/P+AP8////8/gB/D+B/////AA/8f4B/j////j+AH8P4H////+AH/w/wP+AA/gAP4Afw/g/////8A//D/g/wAD+AA/gB/D+H/wf//wH/8H+H+AAP4AD+AH8P4f8Ae//gf/wP8/4AA/gAP4Afw/j/gAD//D//A/7/AAD+AA/gB/D+P8AAP/+f/8B//4AAP4AD+AH8P4/gAA//7//wD//gAA/gAP///w/j+AAD+//9/AP/8AAD+AA////D+f4AAP5//n8Af/gAAP4AD///8P5/gAA/n/8fwA/+AAA/gAP///w/n+AAD+P/x/AD/wAAD+AA////D+P4AAP4f+H8AH+AAAP4AD///8P4/gAA/h/wfwAP4AAA/gAP4Afw/j+AAD+D/B/AA/gAAD+AA/gB/D+P8AAP4H4H8AD+AAAP4AD+AH8P4f4AA/gPAfwAP4AAA/gAP4Afw/h/wB7+AAB/AA/gAAD+AA/gB/D+H/4//4AAH8AD+AAAP4AD+AH8P4P////gAAfwAP4AAA/gAP4Afw/gf///+AAB/AA/gAAD+AA/gB/D+A////4AAH8AD+AAAP4AD+AH8P4B////gAAfwAP4AAA/gAP4Afw/gD//5+AAB+AA/AAAB+AA/AA/D8AD/+BAAAAgAA4AAABgAAwAAgDAAB/AA="),
+    "Secret": (30, 154, "AfwAAAAAAAPAAAAAAAAAAAAAAAH/4B///wAH/wH//gD///z////x//wP///gD//wf//gP///P////P//g///+Af//h///A///+////8///D///4D///H//+D///7////3//8P///gf//8f//8P///P////f//g///+D///x///w///8H///h/B8D///wf//+H///j///gAH8AP8DgP4AAD/wD4fwH+P4AAAAfwA/wAA/gAAP+ACB/AP4/gAAAB/AB/AAD+AAA/wAAH8A/j+AAAAH8AH/AAP4AAH+AAAfwD+P4AAAAfwAf/4A///Af4AAB/AP4//+AAB/AA//4D//8B/AAAH8B/j//8AAH8AD//4P//4H8AAAfwP+P//wAAfwAH//w///gfwAAB///4///AAB/AAH//D//+B/AAAH///D//8AAH8AAH/+P//wH8AAAf//4P//wAAfwAAB/4//+Af4AAB///g//+AAB/AAAB/j+AAA/gAAH//+D+AAAAH8ADgD+P4AAD/AAAf//4P4AAAAfwAfgP4/gAAP+AHB///w/gAAAB/AD/A/j+AAAf+B+H8D/D+AAAAH8AP+P+P///B///4fwH8P///AAfwA///4///+D///x/Af4///8AB/AB///D///4H///H8B/j///4AH8AH//8P///gP//8fwD/P///gAfwAP//g///+Af//h/AP8///+AB/AAP/4D///4Af/4H4Afj///wAH4AAP+AH///AAf+APgB8H///AAPgAA="),
+    "Ancient": (30, 180, "AAcAAHgADwAB/gB4H///B4AA8P///+AA/AAP4AP4AP/8D8P///j+AD+P////AB/AAP4AP4Af//D+P///j+AD+P////AB/gAP8AP4B///j+P///j/AD+P////AD/gAP+AP4D///j+P///j/gD+P////AD/wAP/AP4H///j+P///j/wD+P///+AH/wAP/AP4P///j+P///D/wD+AA/gAAH/4AP/gP4P/A/D+P4AAD/4D+AA/gAAP/4AP/wP4f8AOD+P4AAD/8D+AA/gAAP/8AP/wP4f4AAD+P4AAD/8D+AA/gAAP/8AP/4P4/wAAD+P4AAD/+D+AA/gAAf/+AP/8P4/wAAD+P//gD//D+AA/gAAf/+AP/+P4/gAAD+P//wD//j+AA/gAA/z/AP/+P4/gAAD+P//4D//j+AA/gAA/z/AP7/P4/gAAD+P//4D+/z+AA/gAB/j/AP5/v4/gAAD+P//4D+f7+AA/gAB/h/gP5//4/gAAD+P//wD+f/+AA/gAD///gP4//4/wAAD+P//wD+P/+AA/gAD///wP4f/4/wAAD+P8AAD+H/+AA/gAH///wP4P/4f4AAD+P4AAD+D/+AA/gAH///4P4P/4f4AED+P4AAD+D/+AA/gAP///4P4H/4f+AeD+P4AAD+B/+AA/gAP///8P4D/4P/h/D+P//+D+A/+AA/gAf4AP8P4B/4H///j+P///j+Af+AA/gAf4AH+P4B/4H///j+P///j+Af+AA/gA/wAH+P4A/4D///j+P///j+AP+AA/gA/wAD/P4Af4A///D+P///j+AH+AA/gA/gAD+P4AP4Af/+D+P///j+AD+AA/gAfgAB8PwAP4AH/4D8H///j8AD+AAfgAHAAA4DAADgAA/gAwB//+AwAA4AAGAA"),
+    "Divine": (30, 132, "f/wAB8DwAAOB8DwAB4H//+//+AD+HwAAfj+H8AH8P//////gD+P4AA/z+H8AH8P//////wD+P4AA/z+H+AH8P//////4D+P8AA/j+H/AH8P//////8D+P8AB/j+H/gH8P//////+D+H+AB/D+H/gH8P////gf/D+H+AD/D+H/wH8P4AA/gH/D+D/AD/D+H/4H8P4AA/gD/j+D/AH+D+H/4H8P4AA/gB/j+B/AH+D+H/8H8P4AA/gA/j+B/gP8D+H/+H8P//g/gA/z+A/gP8D+H//H8P//w/gA/z+A/wf4D+H//H8P//w/gA/z+Afwf4D+H9/n8P//w/gA/z+Af4fwD+H8/38P//w/gA/z+AP4/wD+H8//8P//w/gA/j+AP8/gD+H8f/8P//w/gA/j+AH9/gD+H8P/8P4AA/gB/j+AH//AD+H8H/8P4AA/gD/j+AD//AD+H8H/8P4AA/gP/D+AD/+AD+H8D/8P4AA///+D+AB/+AD+H8B/8P//+///+D+AB/8AD+H8A/8P//////8D+AA/8AD+H8A/8P//////4D+AA/4AD+H8Af8P//////wD+AAf4AD+H8AP8P//////AD+AAfwAD+H8AH8P///f/8AB+AAPgAB+H4AH8P///P/wAA8AAHAAA8DwAD4H//+"),
+    "Ethereal": (30, 210, "f//8f///8PAAPA///wf/4AP//+AAHAAD4AA///+f///+fgAfh///4//+Af///AAPgAH8AA///+f///+fwA/h///4///gf///AAfwAH8AA///+f///+fwA/h///8///wf///AA/wAH8AA///+f///+fwA/h///8///4f///AA/4AH8AA///+f///8fwA/h///4///8f///AB/4AH8AA///8AB/AAfwA/h///4///8f//+AB/8AH8AA/gAAAB/AAfwA/h/AAA/gf8fwAAAD/8AH8AA/gAAAB/AAfwA/h/AAA/gH+fwAAAD/+AH8AA/gAAAB/AAfwA/h/AAA/gH+fwAAAH/+AH8AA/gAAAB/AAfwA/h/AAA/gD+fwAAAH//AH8AA//+AAB/AAfwA/h//8A/gD+f//AAH//AH8AA///AAB/AAf///h//+A/gH+f//gAP//gH8AA///gAB/AAf///h//+A/gP+f//wAP9/gH8AA///gAB/AAf///h//+A///8f//wAf4/wH8AA///gAB/AAf///h//+A///8f//wAf4/wH8AA///AAB/AAf///h//+A///4f//gA/w/wH8AA///AAB/AAf///h//+A///4f//gA///4H8AA/wAAAB/AAfwA/h/AAA///wf4AAB///4H8AA/gAAAB/AAfwA/h/AAA///wfwAAB///8H8AA/gAAAB/AAfwA/h/AAA///4fwAAD///8H8AA/gAAAB/AAfwA/h/AAA/wf4fwAAD///+H8AA///4AB/AAfwA/h///w/gP8f//8H///+H8AA///+AB/AAfwA/h///4/gP8f///H+AD/H+AA///+AB/AAfwA/h///4/gH+f///P8AD/H//////+AB/AAfwA/h///8/gH+f///P8AB/n//////+AB/AAfwA/h///8/gD+f///P4AB/n//////+AB/AAfwA/h///4/gD+f///P4AA/n///f//+AA/AAfgAfh///4fgD8P///HwAA/D///H//4AAMAAGAAEAf//gEAAwD//8DgAAcA//8A="),
+    "Cosmic": (30, 152, "AAeAAAHwAAB/AAAAAAAAAAAPAAA/+AAP/gAB/+AfgAAfg/AAf/AB//4AP/+AB//wP4AAP8fwA//8A///AP//wA//+D/AAD/H8Af//gf//4H///AP//w/4AB/x/AP//8P//+D///4H//8P/AA/8fwH///H///g///+B//+D/wAf/H8D///z///wf/v/wfwfA/+AP/x/B///5/4B8H/Af+P8DgP/wD/8fw/8A+f8AED/gD/j/AAD/+B//H8P+ACH+AAA/wAf4fwAA//w//x/D/AAD/AAAf4AD/H/AAP/8f/8fx/gAA/wAAH+AA/x//gD//n//H8f4AAP4AAB/AAH8P/+A/////x/H8AAD+AAAfwAB/D//4P7//38fx/AAA/gAAH8AAfwf//D+f/5/H8fwAAP4AAB/AAH8B//w/j/8fx/H8AAD+AAAfwAB/AH/+P4/+H8fx/AAA/wAAH+AA/wAH/j+H/h/H8f4AAH8AAB/gAP8AAf4/g/wfx/D+AAB/gAAP8AH+DgD+P4H4H8fw/wAAf8AOD/gD/h+A/j+B8B/H8P+AHD/wPwf8B/w/wP4/gAAfx/B/4H4///8H///8P+P+P4AAH8fwf//+H///g///+D///j+AAB/H8D///w///4H///Af//w/gAAfx/Af//8H//+A///gH//8P4AAH8fwD///A///AH//wA//+D+AAB/H8Af//gD//AA//4AD/+A/gAAfh/AB//gAP/AAD/4AAP+AHwAAD4PgAH/g"),
+    "Eternal": (30, 186, "f//8f///8P//8H/+AD4AB4AAOAADwAA///+f///+f//+P//gH8AD8AAfgAH4AA///+f///+f//+P//4H+AD+AA/gAH8AA///+f///+f///P//8H/AD+AA/wAH8AA///+f///+f///P//+H/AD+AB/wAH8AA///+f///8f//+P///H/gD+AB/4AH8AA///8AB/AAf//+P///H/wD+AD/4AH8AA/gAAAB/AAfwAAP4H/H/4D+AD/8AH8AA/gAAAB/AAfwAAP4B/n/4D+AH/8AH8AA/gAAAB/AAfwAAP4B/n/8D+AH/+AH8AA/gAAAB/AAfwAAP4A/n/+D+AH/+AH8AA//+AAB/AAf//AP4A/n/+D+AP//AH8AA///AAB/AAf//gP4B/n//D+AP//AH8AA///gAB/AAf//gP4D/n//j+Af5/gH8AA///gAB/AAf//gP///H9/z+Af5/gH8AA///gAB/AAf//gP///H8/z+A/x/gH8AA///AAB/AAf//gP//+H8f/+A/w/wH8AA///AAB/AAf//gP//+H8P/+B///wH8AA/wAAAB/AAfwAAP//8H8P/+B///4H8AA/gAAAB/AAfwAAP//8H8H/+D///4H8AA/gAAAB/AAfwAAP//+H8D/+D///8H8AA/gAAAB/AAfwAAP8H+H8B/+H///8H8AA///4AB/AAf//8P4D/H8B/+H///+H8AA///+AB/AAf//+P4D/H8A/+P8AH+H8AA///+AB/AAf//+P4B/n8Af+P8AD/H//+///+AB/AAf///P4B/n8AP+f4AD/H//////+AB/AAf///P4A/n8AP+f4AB/n//////+AB/AAf//+P4A/n8AH+fwAB/H///f//+AA/AAf//+H4A/D8AD8PwAA+H//+H//4AAMAAH//4BAAMAwAAwDgAAcB//4A="),
+    "Ascended": (30, 216, "AAAAAAP4AAAPAAAAAAAAAAAAAAAAAAAAAAAAAAeAAA//AAD/4B///w/AAfh//4AH///h//wAAA/AAD//gAP/+D///4/gA/h//+AH///j//8AAB/AAH//wA///j///4/wA/h///AH///z///AAB/gAH//4B///z///4/wA/h///gH///z///gAD/gAP//4D///z///4/4A/h///wH///j///wAD/wAP//wH///j///4/8A/h///4H///j///4AH/wAP4PgP///j///w/+A/h///8H///D///8AH/4Af4HAP/AfD+AAA/+A/h/Af+H8AAD+A/8AP/4Af4AAP8AGD+AAA//A/h/AP+H8AAD+AP+AP/8AP4AAf4AAD+AAA//g/h/AH+H8AAD+AH+Af/8AP+AAf4AAD+AAA//w/h/AD/H8AAD+AH+Af/+AP/8AfwAAD//8A//w/h/AD/H//wD+AD/A/3+AH//AfwAAD//8A//4/h/AB/H//4D+AD/A/z/AH//w/wAAD//+A//8/h/AB/H//4D+AD/B/j/AD//4/wAAD//+A/v+/h/AB/H//4D+AD/B/h/gA//4/wAAD//+A/n+/h/AB/H//4D+AD/D/h/gAP/8fwAAD//8A/j//h/AB/H//4D+AD/D///wAA/8fwAAD//4A/h//h/AD/H//wD+AD/H///wAAP8f4AAD+AAA/h//h/AD/H8AAD+AH+H///4HAH8f4AAD+AAA/g//h/AH+H8AAD+AP+P///4PwH8P+AGD+AAA/gf/h/AP+H8AAD+Af8P///8f4H8P/AfD+AAA/gP/h/A/8H8AAD+B/8f///8f8f8H///j///w/gP/h///8H///j///4f4AH+f//8H///j///4/gH/h///4H///j///wfwAH+P//4D///z///4/gD/h///wH///z///w/wAD+P//4B///j///4/gB/h///gH///z///A/wAD+H//wAf//D///4/gB/h///AH///z//+AfgAB+B//AAP/+D///4/AA/h//8AH///j//8APAAB8Af8AAB/4B///wfAAfA//gAD///h//gA"),
+    "Infinite": (30, 167, "fA8AAeB///g+B4AA8Dwf///4f//9/D+AD+H///j+H8AH8Px////5////+H8AH8P///H8P4AP4fz////z////8P8AP4f///P4f4Afw/n////n////4f8Afw///+fw/4A/h/P////P////w/8A/h///4/h/4B/D+P///8f////h/4B/D///x/D/wD+H8AB/AA///9/D/4D+H8AAD+H/wH8P4AD+AB/AAD+H/4H8P4AAH8P/wP4fwAH8AD+AAH8P/wP4fwAAP4f/gfw/gAP4AH8AAP4f/wfw/gAAfw//g/h/AAfwAP4AAfw//w/h//8A/h//h/D+AA/gAf//A/h//x/D//8B/D//j+H8AB/AA///B/D//j+H//4D+H//H8P4AD+AB///D+H9/n8P//wH8P7/P4fwAH8AD//+H8P5/v4f//gP4fz/fw/gAP4AH//8P4fz//w///Afw/n//h/AAfwAP//wfw/j//h//+A/h/H//D+AA/gAf//g/h/D//D+AAB/D+H/+H8AB/AA/wAB/D+D/+H8AAD+H8H/8P4AD+AB/AAD+H8H/8P4AAH8P4P/4fwAH8AD+AAH8P4H/4fwAAP4fwP/w/gAP4AH8AAP4fwH/w/gAAfw/gP/h/AAfwAP//+fw/gH/h/AAA/h/AP/D+AA/gAf////h/AP/D+AAB/D+Af+H8AB/AA/////D+AP+H8AAD+H8Af8P4AD+AB////+H8AP8P4AAH8P4Af4fwAH8AD////8P4AP4fwAAP4fwAfw/gAP4AH///34fgAfw/AAAPw/AA/h+AAfgAH///ngeAAfA8AAAPA8AA+B4AAeAAH//+A"),
+}
+
+label_size = {"now": None, "try": 0}     # letter height on this screen, learned from the first clear label
+_word_cache = {}
+
+def _rarity_word(name, size):
+    """The word at a letter height: centred brightness pattern, its area, its strength."""
+    if (name, size) not in _word_cache:
+        rows, cols, data = RARITY_SHAPES[name]
+        bits = np.unpackbits(np.frombuffer(base64.b64decode(data), np.uint8))[:rows * cols]
+        word = cv2.resize(bits.reshape(rows, cols).astype(np.float32), None,
+                          fx=size/28, fy=size/28, interpolation=cv2.INTER_AREA)
+        word = cv2.copyMakeBorder(word, 2, 2, 2, 2, cv2.BORDER_CONSTANT)
+        area = cv2.dilate((word > 0.35).astype(np.uint8),        # letters plus their black outline
+                          cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))).astype(np.float32)
+        word = (word - (word * area).sum() / area.sum()) * area
+        _word_cache[name, size] = word, area, float(np.sqrt((word ** 2).sum()))
+    return _word_cache[name, size]
+
+def rarity_scores(hsv, sizes):
+    """[(match up to 1, rarity, size)], best first, for the label over the crosshair."""
+    h, w = hsv.shape[:2]
+    view = hsv[int(h*0.33):int(h*0.497), int(w*0.42):int(w*0.58), 2]
+    view = cv2.resize(view, None, fx=960/w, fy=960/w, interpolation=cv2.INTER_AREA).astype(np.float32)
+    square, found = view * view, []
+    for name in RARITY_SHAPES:
+        for size in sizes:
+            word, area, strength = _rarity_word(name, size)
+            if word.shape[0] > view.shape[0] or word.shape[1] > view.shape[1]: continue
+            match = cv2.matchTemplate(view, word, cv2.TM_CCORR)
+            total = cv2.matchTemplate(view, area, cv2.TM_CCORR)
+            spread = cv2.matchTemplate(square, area, cv2.TM_CCORR) - total * total / area.sum()
+            # flat areas have no text; without the floor they divide by almost nothing
+            score = match / (strength * np.sqrt(np.maximum(spread, area.sum() * 400)))
+            found.append((float(score.max()), name, size))
+    return sorted(found, reverse=True)
 
 def find_rarity(hsv, enabled):
-    # The game labels only the animal under the crosshair, just above centre.
-    h, w = hsv.shape[:2]
-    x0, x1 = int(w*0.465), int(w*0.535)
-    roi = hsv[int(h*0.40):int(h*0.492), x0:x1]
-    dark = (roi[..., 2] < 50).astype(np.uint8)
-    outlined = cv2.dilate(dark, np.ones((9, 9), np.uint8))
-    mid = roi.shape[1] // 2
-    best, best_n = None, 0
-    for name, (low, high) in RARITY_RANGES.items():
-        if not high.any(): continue                  # Secret = rainbow, skip
-        m = cv2.inRange(roi, low, high) & (outlined * 255)
-        left, right = cv2.countNonZero(m[:, :mid]), cv2.countNonZero(m[:, mid:])
-        if min(left, right) > 120 * (w / 1920) ** 2 and left + right > best_n:
-            best, best_n = name, left + right
-    return best if best in enabled else None
+    """Reads the rarity word. Returns it only when it is clear and ticked."""
+    size = label_size["now"]
+    if size is not None: sizes = (size - 0.25, size, size + 0.25)
+    else:
+        # Trying every size at once is too slow to aim with: the usual one, then another few.
+        label_size["try"] += 1
+        turn = label_size["try"]
+        first = 9.75 if turn % 2 else 9 + turn // 2 % 7 * 0.75
+        sizes = (first, first + 0.25, first + 0.5)
+    found = rarity_scores(hsv, sizes)
+    score, name, size = found[0]
+    if name == "Common" and next(f[0] for f in found if f[1] == "Uncommon") > 0.6:
+        name = "Uncommon"                        # COMMON also fits inside UNCOMMON
+    second = max(f[0] for f in found if f[1] != name and not (name == "Uncommon" and f[1] == "Common"))
+    if score < 0.65 or score - second < 0.10: return None
+    if label_size["now"] is None:
+        if name == "Common": return None          # may be part of UNCOMMON at another size
+        if score > 0.76: label_size["now"] = size
+    return name if name in enabled else None
 
 # ---------- config ----------
 DEFAULT_CFG = {
@@ -703,7 +788,6 @@ def walk_step(hsv, now):
     return "search: looking for strip"
 
 sign_heights = (0.40, 0.36, 0.32)   # where to hold the MAX RANGE sign; smaller aims lower
-WALL_BELOW_SIGN = 0.08              # the range wall meets the floor this far under its sign
 look_points = (0.0, 0.3, -0.3)      # where to look, in scope widths from the start
 scope_side = 360
 
@@ -711,7 +795,7 @@ def new_hunt():
     return {"mode": "probe", "wait": 0.0, "gain": 1.0, "probe": 30, "still": None,
             "pos": [0.0, 0.0], "targets": [], "look": 0, "seen": None, "shots": 0, "skip": 0.0,
             "travel": "up", "world": None, "since": 0.0, "last": 0.0, "knob": 0.0,
-            "glide": None, "sign": None, "floor": None}
+            "glide": None, "sign": None, "floor": None, "feet": None, "tries": 0}
 
 hunt = new_hunt()
 
@@ -727,11 +811,11 @@ def moving_animals(before, after, scale):
     m = (cv2.absdiff(before, after) > 28).astype(np.uint8)
     m[:int(scope_side*0.30)] = 0                 # clouds and flags
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
-    m = cv2.dilate(m, np.ones((9, 9), np.uint8))
+    m = cv2.dilate(m, np.ones((13, 11), np.uint8))   # join the parts of one animal
     if m.mean() > 0.5: return []                 # the whole view moved, not the animals
     n, _, stats, centres = cv2.connectedComponentsWithStats(m)
     c = scope_side / 2
-    found = [((x - c) * scale, (y - c) * scale, (st[1] + st[3] - 4 - c) * scale) for (x, y), st in zip(centres[1:], stats[1:])
+    found = [((x - c) * scale, (y - c) * scale, (st[1] + st[3] - 6 - c) * scale) for (x, y), st in zip(centres[1:], stats[1:])
              if st[cv2.CC_STAT_AREA] > 120]
     return sorted(found, key=lambda t: t[0]**2 + t[1]**2)[:6]
 
@@ -743,7 +827,7 @@ def glide_step(height):
     """One small part of the glide: quick at first, easing to a stop."""
     dx, dy = hunt["glide"]
     left = (dx*dx + dy*dy) ** 0.5
-    step = min(left, max(4.0, min(left * 0.3, height * 0.05)))
+    step = min(left, max(6.0, min(left * 0.35, height * 0.07)))
     mx, my = [round(v * step / max(left, 1e-6) / hunt["gain"]) for v in (dx, dy)]
     if mx or my:
         hid_move(mx, my)
@@ -801,14 +885,38 @@ def travel_step(hsv, knob, worlds, now):
     _hold_key("s")
     return "scope: looking for ticked world"
 
-def in_world(hsv):
-    """True when what is under the crosshair can be hit and stands on the wanted floor."""
-    if hunt["travel"] == "top" and (hunt["sign"] is None or hunt["sign"] + WALL_BELOW_SIGN > 0.51):
-        return False                             # may be standing behind the range wall
-    if hunt["floor"] is None: return False
+def feet_ok(hsv, x, feet):
+    """True when something at x with its feet at this height (0 to 1) stands on the wanted floor."""
+    floor = hunt["floor"]
+    if floor is None: return False
+    base = 0.0
+    if hunt["travel"] == "top":
+        if hunt["sign"] is None: return False
+        base = hunt["sign"]
+    if not base + floor[2] < feet < base + floor[3]: return False
     h, w = hsv.shape[:2]
-    beside = [hsv[int(h*0.52):int(h*0.60), int(w*a):int(w*b)] for a, b in ((0.42, 0.47), (0.53, 0.58))]
-    return max(on_floor(p, hunt["floor"]) for p in beside) > 0.3
+    y0, y1 = int(h * (feet - 0.012)), int(h * (feet + 0.012))
+    beside = [hsv[y0:y1, int(max(0, x + w*a)):int(max(0, x + w*b))] for a, b in ((-0.06, -0.02), (0.02, 0.06))]
+    return max(on_floor(p, floor) for p in beside) > 0.4
+
+def clear_below(hsv, feet):
+    """True when bare floor shows right under these feet. A body there means a nearer animal
+    from another world is standing in front."""
+    h, w = hsv.shape[:2]
+    rows = hsv[int(h*(feet + 0.015)):int(h*(feet + 0.035))].astype(int)
+    if rows.size == 0: return False
+    under = rows[:, int(w*0.488):int(w*0.512)]
+    for a, b in ((0.44, 0.47), (0.53, 0.56)):
+        floor = np.median(rows[:, int(w*a):int(w*b)].reshape(-1, 3), axis=0)
+        hue = np.abs((under[..., 0] - floor[0] + 90) % 180 - 90)
+        if ((hue <= 9) & (np.abs(under[..., 1] - floor[1]) <= 50)).mean() > 0.6: return True
+    return False
+
+def in_world(hsv):
+    """True when the picked animal is under the crosshair and still on the wanted floor."""
+    if hunt["feet"] is None or hunt["glide"]: return False
+    feet = 0.5 + hunt["feet"]
+    return feet_ok(hsv, hsv.shape[1] / 2, feet) and clear_below(hsv, feet)
 
 def scope_step(hsv, rarities, now, worlds=()):
     """One look through the scope. Returns (phase, fired)."""
@@ -827,22 +935,21 @@ def scope_step(hsv, rarities, now, worlds=()):
 
     sign = max_range_height(hsv) if hunt["glide"] is None else None
     if sign is not None: hunt["sign"] = sign
-    name = find_rarity(hsv, rarities) if now >= hunt["skip"] else None
-    if name and in_world(hsv):
-        if hunt["glide"]:                        # passing over a good one: stop on it
-            hunt.update(glide=None, seen=None, wait=now + 0.04)
-            return f"locking on:{name}", False
-        if now < hunt["wait"]: return f"locking on:{name}", False
-        if hunt["seen"] == name:
+    seen = None
+    if hunt["feet"] is not None and not hunt["glide"] and now >= max(hunt["wait"], hunt["skip"]):
+        seen = find_rarity(hsv, RARITY_SHAPES)
+    if seen in rarities and in_world(hsv):
+        if hunt["seen"] == seen:
             hunt["seen"] = None
             hunt["shots"] += 1
             if hunt["shots"] >= 3:               # shots are not landing, try another animal
-                hunt.update(shots=0, skip=now + 1.0, mode="look", targets=[])
+                hunt.update(shots=0, skip=now + 1.0, mode="look", targets=[], feet=None)
             hid_lclick()
-            return f"shoot:{name}", True
-        hunt["seen"] = name
-        return f"locking on:{name}", False
-    if hunt["seen"]: hunt.update(seen=None, mode="look", targets=[])   # it walked off, find it again
+            return f"shoot:{seen}", True
+        hunt["seen"] = seen
+        return f"locking on:{seen}", False
+    hunt["seen"] = None
+    if seen: hunt.update(mode="visit", tries=9)  # not a wanted one: next animal
     if hunt["glide"]:
         if glide_step(h): return label, False
         hunt["wait"] = now + 0.05
@@ -874,28 +981,39 @@ def scope_step(hsv, rarities, now, worlds=()):
             y = (0.0, 0.10, -0.10)[hunt["look"] % 3] * h - hunt["pos"][1]
             x = -hunt["pos"][0]
         scope_move(x, float(np.clip(y, -0.25*h, 0.25*h)))
-        hunt.update(look=hunt["look"] + 1, mode="look")
+        hunt.update(look=hunt["look"] + 1, mode="look", feet=None)
     elif mode == "look":
-        near = 0.54 if hunt["travel"] == "there" else (hunt["sign"] or 0.40) + WALL_BELOW_SIGN + 0.05
-        hue = floor_hue(hsv, near, near + 0.06)
-        if hue is not None: hunt["floor"] = hue
+        floor = find_floor(hsv, None if hunt["travel"] == "there" else hunt["sign"])
+        world = worlds[0] if len(worlds) == 1 else hunt["world"]
+        if floor is not None: hunt["floor"] = floor if right_look(floor, world) else None
         hunt.update(still=view, mode="spot", wait=now + 0.10)
     elif mode == "spot":
         x, y = hunt["pos"]
-        wall = -0.5*h if hunt["travel"] == "there" or hunt["sign"] is None \
-               else (hunt["sign"] + WALL_BELOW_SIGN - 0.5) * h
         good = []
         for a, b, feet in moving_animals(hunt["still"], view, scale):
-            cx, fy = int(hsv.shape[1]/2 + a), int(h/2 + feet)
-            under = hsv[max(0, fy):fy + int(h*0.03), max(0, cx - int(h*0.04)):cx + int(h*0.04)]
-            if feet > wall and hunt["floor"] is not None and on_floor(under, hunt["floor"]) > 0.4:
-                good.append((x + a, y + b))
+            if feet_ok(hsv, hsv.shape[1]/2 + a, 0.5 + feet/h):
+                good.append((x + a, y + b, (feet - b) / h))
         hunt.update(targets=good, mode="visit")
+    if hunt["mode"] == "visit" and hunt["feet"] is not None and hunt["tries"] < 3:
+        # Arrived but no label yet: it walked on, so see where it went and follow.
+        hunt.update(still=view, mode="follow", wait=now + 0.06)
+        return label, False
+    if hunt["mode"] == "follow":
+        hunt.update(mode="visit", tries=hunt["tries"] + 1)
+        near = [t for t in moving_animals(hunt["still"], view, scale)
+                if abs(t[0]) < 0.12*h and abs(t[1]) < 0.08*h and feet_ok(hsv, hsv.shape[1]/2 + t[0], 0.5 + t[2]/h)]
+        if near:
+            a, b, feet = near[0]
+            hunt["feet"] = (feet - b) / h
+            if abs(a) + abs(b) > 0.01*h: scope_move(a, b)
+            return label, False
+        hunt["tries"] = 9
     if hunt["mode"] == "visit":
         if not hunt["targets"]:
             hunt["mode"] = "point"
         else:
-            x, y = hunt["targets"].pop(0)
+            x, y, hunt["feet"] = hunt["targets"].pop(0)
+            hunt["tries"] = 0
             scope_move(x - hunt["pos"][0], y - hunt["pos"][1])
     return label, False
 
@@ -1130,7 +1248,7 @@ class App(ctk.CTk):
                 ).pack(anchor="w", padx=14, pady=2)
         ctk.CTkLabel(box, text="", height=4).pack()
 
-        self.rare_vars = self._tick_list(root, "Target rarities", RARITY_RANGES, "rarities")
+        self.rare_vars = self._tick_list(root, "Target rarities", RARITY_SHAPES, "rarities")
         self.world_vars = self._tick_list(root, "Worlds (none ticked = best one)", WORLD_SHAPES, "worlds")
 
     def _tick_list(self, root, title, names, key):
@@ -1214,12 +1332,9 @@ class App(ctk.CTk):
         os.makedirs(d, exist_ok=True)
         ts = datetime.datetime.now().strftime("%H%M%S")
         with state_lock:
-            bgr = state["last_shot"]; hsv = state["last_hsv"]
+            bgr = state["last_shot"]
         if bgr is None: return
         cv2.imwrite(os.path.join(d, f"shot_{ts}.png"), bgr)
-        for name, (low, high) in RARITY_RANGES.items():
-            cv2.imwrite(os.path.join(d, f"mask_{name}_{ts}.png"),
-                        cv2.inRange(hsv, low, high))
 
     def hard_reload(self):
         import subprocess
