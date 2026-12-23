@@ -388,13 +388,83 @@ def max_range_height(hsv):
     x0 = int(w*0.27)
     roi = hsv[:, x0:int(w*0.73)]
     red = ((roi[..., 0] <= 8) | (roi[..., 0] >= 174)) & (roi[..., 1] > 150) & (roi[..., 2] > 190)
-    dark = cv2.dilate((roi[..., 2] < 50).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    dark = cv2.dilate((roi[..., 2] < 100).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
     m = cv2.morphologyEx((red & dark).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 25), np.uint8))
     n, _, stats, _ = cv2.connectedComponentsWithStats(m)
     for x, y, bw, bh, area in stats[1:]:
-        if w*0.09 < bw < w*0.2 and 4 < bw/bh < 9 and area > 0.35 * bw * bh:
+        if w*0.09 < bw < w*0.2 and 4 < bw/bh < 16 and area > 0.35 * bw * bh:
             return (y + bh/2) / h
     return None
+
+WORLD_SHAPES = {     # game font, 20 rows high, in unlock order
+    "Farm": (52, "f+AAAAAAD/8AAAAAAP/wAAAAAA//AAAAAADwAAAAAAAPAA/z/O88/4H/P+//7/w/8/z////H3z4P///4ePPA88/wB488Dzz/AHjzwPPP8AP/PA88/wA/88Dzz/AB/zwPPPYAB3GA4YYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="),
+    "Forest": (67, "f+AAAAAAAAAf/gAAAAAAAcP/wAAAAAAAPH/4AAAAAAAHjwADAAAGAMDx4AH8f8fw/n//4H/P+f8/7//+H/n/f/e5///Hz74PHvgPH/jw94H/z+HjwB4e8D/x/jx4A+PeB/wPx48AP/PA+IZ4/eAH/ngP+f8fvAB/jwH/P+HzAAPgwA/B8B4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+    "Savanna": (88, "HwAAAAAAAAAAAAA/wAAAAAAAAAAAAH/AAAAAAAAAAAAA/8AAAAAAAAAAAADwgAAQEAAAAAAAAPAB/3g4f87w/4H/fgP/eDz/z/z/w/9/x/98ef/P/P/n/z/n/zx5/8++++ffB+8PPvHjzx7x548B7w8f8cPOHvDnD/Hnnw/h584e8Oef/+f/D8H/zh7w5///5/8HwP/OHvDj/3/D/weAf84e8OH/HwDmAwA5jgxg4OYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="),
+    "Jungle": (67, "AcAAAAAAOAAAOAAAAAAPAAAHAAAAAAHgAADgAAAAADwAABwAAAAAB4BgA54c7wP+8H8Ac8ef8P/eH/AOePP/H/vD/wHPHn3n33j54Dnjzx7x7x/8Bzx5w9494/+x5484e8+8f8/8/+cPf/Pvjf+P/OHn/nz/n+D/nDx/z4/x8A5zgwB48P4AAAAAAQ8AAAAAAAAAf8AAAAAAAAAP+AAAAAAAAAD+AAAA"),
+    "Desert": (67, "fwAAAAAAAAAf+AAAAAAAAeP/gAAAAAAAPH/4AAAAAAAHjx+BwDAHAADx4PD+H8P4/3/8Hj/n+P+f7/+Bz/z3P/P9//A5454Hj3gPHg9/8/j/7wHjwe/+P5/54Dx4ff8D+/48B4//HjHPfEeA/f/D/z/v/PAfv/A/5/j/ngHz+AP4fgfjgB4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+    "Snow": (54, "HwAAAAAAAP8AAAAAAAf8AAAAAAA/8AAAAAAA8IAAAwAAA8Af8D8OOPfgf+P/PPPf8f+P/PfeP+fffPvf+B+ePeHn/+AeePeHn/88eePePj/8/+ePP/D74/+ePP/D54f8cPH+B54HwcGB4AwwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+    "Swamp": (71, "HwAAAAAAAAAAf4AAAAAAAAAB/wAAAAAAAAAH/gAAAAAAAAAPCAAAAAAAAAAeAeOOH+f58f4fg888/8//8/8/4995/5//5/4/5/733z//z74Pz//PHnnnnjwHj/+ePPPHPH+PH/48eeeOef/+H3x/888c/9/8PPh/5545/5/weOB/zzxz/g+AYYB7jDjnsAAAAAAAAAAPAAAAAAAAAAAeAAAAAAAAAAA8AAAAAAAAAAB4AA=="),
+    "Ocean": (63, "B8AAAAAAAAA/4AAAAAAAAP/gAAAAAAAD/+AAAAAAAAfHwAAMAAAAHwPD8P4P+f88B4/z/j/z/3gPP+/+f+f+8B77nj33z7/gPeA/+8eeP8B7wH/3jzx7wffM/48eePf/x/3xH/zx5/8P+f8f+ePH/A/x/h/zx4PwB4H4HOcGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+    "Deep Sea": (92, "fwAAAAAAAB8AAAAP/AAAAAAAA/wAAAD/4AAAAAAAf+AAAA//AAAAAAAH/AAAAPH4HAHAAADwgHAADweH8H8f4AeAH8H/8Hj/j/n/AH8D/j//A9/5/5/4B/x/5//wPeOePffAP+ePff8Hv/n/3jwAfn/3j/B7/7/548AB9/5w/w+f4f8efAcOf8ef//HjHhH/gP/nxH///h/5/5/4B/5/4///wP+P+f8AP8P+H/fwB/A/HsAB8A/A5gAAAAAB4AAAAAAAAAAAAAAeAAAAAAAAAAAAAAHgAAAAAAAAAAAAAB4AAAAAAAA="),
+    "Dino": (44, "fwHAAAAP/B4AAAD/4cAAAA//AAAAAPH4AAAGDwec/4H88Hnv/D/vA97/5/7wPe++ef8HnvHvD/B57x7w/w+e8e+P//HvHn///h7x5/7/we8eP8fwHGDg+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+    "Circus": (62, "A8HAAAAAAAA/zwAAAAAAA/+cAAAAAAAf/gAAAAAAAHwwAAAAAADD4Ac/w/PDj+8APP8/7w5/vADz/P+8Oe7wA88n3PDng8APPB4Dw5/PgDzweA8OP58M88HyPnh/f/vPA/5/5zz/7zwP+f+f8f+84B/j/n+B+HOAHgc4/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+    "Spooky": (73, "HwAAAAAAPAAAH+AAAAAAHgAAH/AAAAAADwAAH/gAAAAAB4AADxgAAHADA8AAJ4A/wP4H4eY4Pfgf8P+P+PeeHv+P/P/n/n/Pnj/nnnn3zz/jzwPzhzx7w9/B/wB5w5w94e/gf548888e8ff4H8/+f+f/P/P+D8f/P+H/H/nvg+H/H+D/B/jzweA+DkAfAPAwwPAABwAAAAAAAPAAA4AAAAAAAHgAAcAAAAAAAHgAAOAAAAAAADwA"),
+    "Volcano": (84, "YAYAA4AAAAAAAA8A8AA8AAAAAAAA8A8AA8AAAAAAAAeB4AA8AAAAAAAAeB4DA8AAAAAABgPDwfw8H4P8/4H8PDw/48P8f8/8P+Hnh/88f8/8/+f+Hnh888fZ98++efD/B4c88B488e8PD/B4c88B488e8PB+B488+J888e+PB+B/8+f8/88ef/A8A/4/f8/88ef+A8Af4/P8f88eP8AYAPgeDwHcYOD4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+    "Sakura": (70, "HwAAeAAAAAAA/wAB4AAAAAAH/AAHgAAAAAA/8AAeAAAAAADwgAB4AAAAAAPAB/njHD3/H/fgP/eccPf8/9/x/9/5w9/n/z/n/3/HD3wffB+8ff4cPeB48B7w9/Bw94HD/Hvn3+Hn3gef/+f/f+f/eB///5/975/94D/3/D/3nj/3gH/HwDuOMDmMAOYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="),
+    "Robot City": (106, "fwAAOAAAAAAB4OAAAD/wAA8AAAPAAf548AAP/gADwAAA8AH/zjwAA/+AAPAAADwA//APAADx8HA8ADgPAD4YA8ABPDx/D/A/j/gfADv+4P8PP+P+H/P+B4Ae/7w/x9/8/8/+/4HgB7/vnv/nzz/7548AeAHjwee/+ePPHvHjwB4AePB/z/54c8e8OPAHwB48D/P/njzz7x48APhnjwH88ff/P/P/j8A//ePwfjw8/4/8f8PwB/94/g+PDx/j/g/gfAD/zh+DwYGD4O4B8A8AD8ODwPAAAAAAAAAAAAAAAAB4AAAAAAAAAAAAAAAAHgAAAAAAAAAAAAAAAA8AAAAAAAAAAAAAAAADwA=="),
+    "Kingdom": (85, "YGeAAAAAHAAAAAeHvAAAAADwAAAAPHzgAAAAB4AAAAHnwAAAAAA8AAAAD3wAAAAAAeBgAAB/wc/4P+H/H8O88/wef+P/H/n/H//fwPP/H/n/3/z///4Hn333z/755///+Dzx7x7x94c88//h5w9494e8Oeef7484e8++fePPPP8+ecPf/P/v/nnn+PvOHn/n/z/jzz/D3nDx/x/4/x557AxzgwB4O4Pg4YYAAAAAY8AAAAAAAAAAAAf8AAAAAAAAAAAAP+AAAAAAAAAAAAD+AAAAAAAA"),
+    "Myth": (52, "YAMAAABwDwB4AAcHAPgPgABwcA/B+AAHBwD8P4gA+HAP4/vB3+f8/3+8Pf9/7//749/n/vf3nnj4ff8+ePeHB4/zx4/wcHD/GHh/BwcP8AeH4Hxw/wB4PgfnD/AHg+B+cPYAMDwBxwYAAAPAAAAAAAB4AAAAAAAHgAAAAAAAcAAAAA=="),
+    "Alien Planet": (125, "AYBw4AAAAA/g8AAAAAAAAB4DjwAAAAD/x4AAAAAAHADwHDgAAAAH/zwAAAAAAPAPwOAAAAAAP/ngAAAAAAeAfgcABwAAAePvAAAAAGA8B/g4cP4/4A8PeD/n/A/n/D/Bx4/5/4B4e8P/P/H/v+PfDjz/z/wDx94f+f+P/f8eeHHnj33wH/zx98+++ePB/8OPf/vHgP/njx549/8eD/8ce/+ePAf+PHjzx7/48P/448/w8eA/gePHnj3/B4f/5954x48B4A/f/PHnjD94Dz7z/zx4DwB+f+ePP/H7wD33j/njwHgB8f88eP+HzAHHnB+ODgOAB4c5wYP4HgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="),
+    "Subzero": (83, "HwAAeAAAAAAAAAf4AA8AAAAAAAAB/wAB4AAAAAAAAH/gADwAAAAAAAAPGAAHgAAAOAAAweAOHv+H/h/H+H8fgcPf+P/H/P+f8/44e/+f+f+f5/4/5w9/8D48e+Dz4Pzh7x4Ph/94PDwHnD3hw+D/zweH+PPPvnj4H/HgeP/+f/f/P/PiPA///8f+/8//f+eB/5/w/9/x/+f88B/g+AcxnB/4PwwA+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="),
+}
+
+def _world_shape(name):
+    w, data = WORLD_SHAPES[name]
+    bits = np.unpackbits(np.frombuffer(base64.b64decode(data), np.uint8))[:20 * w]
+    return bits.reshape(20, w).astype(np.float32)
+
+def read_world(hsv):
+    """Name on the banner that shows when the scope enters a world, or None."""
+    h, w = hsv.shape[:2]
+    if w != 1920:
+        hsv = cv2.resize(hsv, (1920, h * 1920 // w), interpolation=cv2.INTER_NEAREST)
+        h, w = hsv.shape[:2]
+    strip = hsv[int(h*0.18):int(h*0.24), int(w*0.40):int(w*0.60)]
+    dark = cv2.dilate((strip[..., 2] < 60).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    text = ((strip[..., 1] < 95) & (strip[..., 2] > 150) & dark).astype(np.float32)
+    if not 0.02 < text.mean() < 0.35: return None
+    best, best_score = None, 0.7
+    for px in (28, 29.5, 31, 32.5):                    # letter height in a 1009 high view
+        k = 20 / (px * h / 1009)
+        small = cv2.resize(text, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+        small = cv2.copyMakeBorder(small, 8, 8, 0, 0, cv2.BORDER_CONSTANT)
+        for name in WORLD_SHAPES:
+            shape = _world_shape(name)
+            x = (small.shape[1] - shape.shape[1]) // 2 - 12
+            if x < 0: continue
+            middle = small[:, x:x + shape.shape[1] + 24]
+            ink = cv2.matchTemplate(middle, np.ones_like(shape), cv2.TM_CCORR)
+            score = cv2.matchTemplate(middle, shape, cv2.TM_CCOEFF_NORMED)
+            score = float(score[ink > 0.6 * shape.sum()].max(initial=0))   # blank areas score 1
+            if score > best_score: best, best_score = name, score
+    return best
+
+def floor_hue(hsv, top, bottom):
+    """Main floor colour between two heights (0 to 1), or None if there is no clear one."""
+    h, w = hsv.shape[:2]
+    band = hsv[int(h*top):int(h*bottom), int(w*0.34):int(w*0.66)].reshape(-1, 3)
+    hues = band[(band[:, 1] > 60) & (band[:, 2] > 60)][:, 0]
+    if len(hues) < 0.3 * max(1, len(band)): return None
+    count = np.bincount(hues, minlength=180)
+    near = sum(np.roll(count, k) for k in range(-4, 5))
+    best = int(near.argmax())
+    return best if near[best] > 0.35 * len(band) else None
+
+def on_floor(patch, hue):
+    """Share of a patch that has this floor colour."""
+    if patch.size == 0: return 0.0
+    off = np.abs((patch[..., 0].astype(int) - hue + 90) % 180 - 90)
+    return float(((off <= 7) & (patch[..., 1] > 60)).mean())
 
 def find_rarity(hsv, enabled):
     # The game labels only the animal under the crosshair, just above centre.
@@ -424,6 +494,7 @@ DEFAULT_CFG = {
     "sub_walk":     True,
     "sub_sell":     True,
     "ignore_focus": False,
+    "worlds":       [],      # empty = best unlocked world
     "rarities":     ["Ancient", "Divine", "Ethereal", "Cosmic", "Eternal", "Ascended", "Infinite"],
 }
 def load_cfg():
@@ -458,7 +529,7 @@ state = {
 state_lock = threading.Lock()
 stop_flag  = threading.Event()
 cfg        = load_cfg()
-walk_held  = {"on": False}   # tracks W key held
+walk_held  = {"on": False, "key": "w"}   # the W or S key being held
 
 _cam = None
 _cam_lock = threading.Lock()
@@ -579,11 +650,14 @@ def hover_worker():
                 hid_move(1, 0); time.sleep(0.01); hid_move(-1, 0)
         time.sleep(0.15)
 
-def _hold_w(on):
-    if on and not walk_held["on"]:
-        kbd.press('w'); walk_held["on"] = True
-    elif not on and walk_held["on"]:
-        kbd.release('w'); walk_held["on"] = False
+def _hold_key(key):
+    """Hold W or S, or nothing."""
+    if walk_held["on"] and walk_held["key"] != key:
+        kbd.release(walk_held["key"]); walk_held["on"] = False
+    if key and not walk_held["on"]:
+        kbd.press(key); walk_held.update(on=True, key=key)
+
+def _hold_w(on): _hold_key("w" if on else None)
 
 nav = {"seen": 0.0, "off": 0.0, "turns": 0, "near": False}
 
@@ -621,13 +695,16 @@ def walk_step(hsv, now):
     turn_camera(nav["off"] or 1, 0.12)
     return "search: looking for strip"
 
-sign_heights = (0.43, 0.39, 0.35)   # where to hold the MAX RANGE sign; smaller aims lower
-look_points = (0.0, 0.35, -0.35)    # where to look, in scope widths from the start
+sign_heights = (0.40, 0.36, 0.32)   # where to hold the MAX RANGE sign; smaller aims lower
+WALL_BELOW_SIGN = 0.08              # the range wall meets the floor this far under its sign
+look_points = (0.0, 0.3, -0.3)      # where to look, in scope widths from the start
 scope_side = 360
 
 def new_hunt():
     return {"mode": "probe", "wait": 0.0, "gain": 1.0, "probe": 30, "still": None,
-            "pos": [0.0, 0.0], "targets": [], "look": 0, "seen": None, "shots": 0, "skip": 0.0}
+            "pos": [0.0, 0.0], "targets": [], "look": 0, "seen": None, "shots": 0, "skip": 0.0,
+            "travel": "up", "world": None, "since": 0.0, "last": 0.0, "knob": 0.0,
+            "glide": None, "sign": None, "floor": None}
 
 hunt = new_hunt()
 
@@ -647,26 +724,88 @@ def moving_animals(before, after, scale):
     if m.mean() > 0.5: return []                 # the whole view moved, not the animals
     n, _, stats, centres = cv2.connectedComponentsWithStats(m)
     c = scope_side / 2
-    found = [((x - c) * scale, (y - c) * scale) for (x, y), st in zip(centres[1:], stats[1:])
+    found = [((x - c) * scale, (y - c) * scale, (st[1] + st[3] - 4 - c) * scale) for (x, y), st in zip(centres[1:], stats[1:])
              if st[cv2.CC_STAT_AREA] > 120]
     return sorted(found, key=lambda t: t[0]**2 + t[1]**2)[:6]
 
 def scope_move(dx, dy):
-    """Move the aim by real screen pixels."""
-    hid_move(round(dx / hunt["gain"]), round(dy / hunt["gain"]))
-    hunt["pos"][0] += dx; hunt["pos"][1] += dy
+    """Start a smooth glide by this many real screen pixels."""
+    hunt["glide"] = [dx, dy]
 
-def scope_step(hsv, rarities, now):
+def glide_step(height):
+    """One small part of the glide: quick at first, easing to a stop."""
+    dx, dy = hunt["glide"]
+    left = (dx*dx + dy*dy) ** 0.5
+    step = min(left, max(4.0, min(left * 0.3, height * 0.05)))
+    mx, my = [round(v * step / max(left, 1e-6) / hunt["gain"]) for v in (dx, dy)]
+    if mx or my:
+        hid_move(mx, my)
+        mx, my = mx * hunt["gain"], my * hunt["gain"]
+        hunt["pos"][0] += mx; hunt["pos"][1] += my
+        if hunt["sign"] is not None: hunt["sign"] -= my / height
+        hunt["glide"] = [dx - mx, dy - my]
+        return True
+    hunt["glide"] = None
+    return False
+
+def travel_step(hsv, knob, worlds, now):
+    """Ride W and S to the wanted world. Returns a phase, or None once there."""
+    name = read_world(hsv)
+    if name: hunt["world"] = name
+    here = hunt["world"]
+    at_top = knob is not None and knob <= 0.36
+    if hunt["travel"] == "up":
+        if not at_top:
+            _hold_key("w"); hunt["since"] = now
+            return "scope: going to best world"
+        _hold_key(None)
+        if not worlds or here in worlds:
+            # shortcut: the last worlds have no range wall, add new ones here
+            hunt.update(travel="there" if here in ("Alien Planet", "Subzero") else "top", knob=knob)
+            return None
+        if now - hunt["since"] < 0.4: return "scope: reading world name"
+        hunt["travel"] = "down"
+    if here in worlds:
+        _hold_key(None)
+        hunt.update(travel="there", knob=knob or 0.0)
+        return None
+    if knob is not None and knob > 0.64:
+        _hold_key(None)
+        if now - hunt["since"] > 6: hunt.update(new_hunt(), last=now, since=now)
+        return "scope: ticked world not found"
+    _hold_key("s"); hunt["since"] = now
+    return "scope: looking for ticked world"
+
+def in_world(hsv):
+    """True when what is under the crosshair can be hit and stands on the wanted floor."""
+    if hunt["travel"] == "top" and (hunt["sign"] is None or hunt["sign"] + WALL_BELOW_SIGN > 0.51):
+        return False                             # may be standing behind the range wall
+    if hunt["floor"] is None: return False
+    h, w = hsv.shape[:2]
+    beside = [hsv[int(h*0.52):int(h*0.60), int(w*a):int(w*b)] for a, b in ((0.42, 0.47), (0.53, 0.58))]
+    return max(on_floor(p, hunt["floor"]) for p in beside) > 0.3
+
+def scope_step(hsv, rarities, now, worlds=()):
     """One look through the scope. Returns (phase, fired)."""
     knob = scope_range(hsv)
-    if knob is None or knob > 0.36:
-        # Never shoot before max range: a lower knob aims at an earlier world.
-        _hold_w(True)
-        hunt.update(new_hunt())
-        return "scope: going to best world", False
-    _hold_w(False)
+    moved_away = hunt["travel"] in ("top", "there") and knob is not None and abs(knob - hunt["knob"]) > 0.03
+    if now - hunt["last"] > 1.5 or moved_away: hunt.update(new_hunt())
+    hunt["last"] = now
+    if hunt["travel"] not in ("top", "there"):
+        phase = travel_step(hsv, knob, worlds, now)
+        if phase: return phase, False
+    _hold_key(None)
+    h = hsv.shape[0]
+    label = f"scope: checking {hunt['world'] or 'animals'}"
+
+    sign = max_range_height(hsv) if hunt["glide"] is None else None
+    if sign is not None: hunt["sign"] = sign
     name = find_rarity(hsv, rarities) if now >= hunt["skip"] else None
-    if name:
+    if name and in_world(hsv):
+        if hunt["glide"]:                        # passing over a good one: stop on it
+            hunt.update(glide=None, seen=None, wait=now + 0.04)
+            return f"locking on:{name}", False
+        if now < hunt["wait"]: return f"locking on:{name}", False
         if hunt["seen"] == name:
             hunt["seen"] = None
             hunt["shots"] += 1
@@ -676,8 +815,11 @@ def scope_step(hsv, rarities, now):
             return f"shoot:{name}", True
         hunt["seen"] = name
         return f"locking on:{name}", False
-    hunt["seen"] = None
-    if now < hunt["wait"]: return "scope: checking animals", False
+    if hunt["seen"]: hunt.update(seen=None, mode="look", targets=[])   # it walked off, find it again
+    if hunt["glide"]:
+        if glide_step(h): return label, False
+        hunt["wait"] = now + 0.05
+    if now < hunt["wait"]: return label, False
     view, scale = scope_view(hsv)
     mode = hunt["mode"]
     if mode == "probe":
@@ -695,29 +837,40 @@ def scope_step(hsv, rarities, now):
         else:
             hunt.update(gain=1.0, mode="point")
     elif mode == "point":
-        x = look_points[hunt["look"] % len(look_points)] * scope_side * scale
-        y = 0.0
-        sign = max_range_height(hsv)
-        if sign is not None:
-            goal = sign_heights[hunt["look"] // len(look_points) % len(sign_heights)]
-            hunt["pos"][1] = 0.0
-            y = float(np.clip((sign - goal) * hsv.shape[0], -200, 200))
-        scope_move(x - hunt["pos"][0], y - hunt["pos"][1])
-        hunt.update(look=hunt["look"] + 1, mode="look", wait=now + 0.09)
+        x = look_points[hunt["look"] % len(look_points)] * scope_side * scale - hunt["pos"][0]
+        turn = hunt["look"] // len(look_points) % len(sign_heights)
+        if hunt["travel"] == "there":            # no wall here, look slightly down into the world
+            y = (0.03, 0.07, 0.11)[turn] * h - hunt["pos"][1]
+        elif hunt["sign"] is not None:
+            y = (hunt["sign"] - sign_heights[turn]) * h
+        else:                                    # sign not found yet, look around for it
+            y = (0.0, 0.10, -0.10)[hunt["look"] % 3] * h - hunt["pos"][1]
+            x = -hunt["pos"][0]
+        scope_move(x, float(np.clip(y, -0.25*h, 0.25*h)))
+        hunt.update(look=hunt["look"] + 1, mode="look")
     elif mode == "look":
+        near = 0.54 if hunt["travel"] == "there" else (hunt["sign"] or 0.40) + WALL_BELOW_SIGN + 0.05
+        hue = floor_hue(hsv, near, near + 0.06)
+        if hue is not None: hunt["floor"] = hue
         hunt.update(still=view, mode="spot", wait=now + 0.10)
     elif mode == "spot":
         x, y = hunt["pos"]
-        found = moving_animals(hunt["still"], view, scale)
-        hunt.update(targets=[(x + a, y + b) for a, b in found], mode="visit")
+        wall = -0.5*h if hunt["travel"] == "there" or hunt["sign"] is None \
+               else (hunt["sign"] + WALL_BELOW_SIGN - 0.5) * h
+        good = []
+        for a, b, feet in moving_animals(hunt["still"], view, scale):
+            cx, fy = int(hsv.shape[1]/2 + a), int(h/2 + feet)
+            under = hsv[max(0, fy):fy + int(h*0.03), max(0, cx - int(h*0.04)):cx + int(h*0.04)]
+            if feet > wall and hunt["floor"] is not None and on_floor(under, hunt["floor"]) > 0.4:
+                good.append((x + a, y + b))
+        hunt.update(targets=good, mode="visit")
     if hunt["mode"] == "visit":
         if not hunt["targets"]:
             hunt["mode"] = "point"
         else:
             x, y = hunt["targets"].pop(0)
             scope_move(x - hunt["pos"][0], y - hunt["pos"][1])
-            hunt["wait"] = now + 0.08
-    return "scope: checking animals", False
+    return label, False
 
 def farm_worker():
     last_click_t = 0.0
@@ -779,7 +932,7 @@ def farm_worker():
             if click_at((w//2, h//2), "continue"): need_equip, paw_t, caught_t = True, 0.0, now
             time.sleep(0.15); continue
         if cfg["sub_shoot"] and scope_active(hsv):
-            phase, fired = scope_step(hsv, cfg["rarities"], now)
+            phase, fired = scope_step(hsv, cfg["rarities"], now, cfg["worlds"])
             with state_lock:
                 state["farm_phase"] = phase
                 state["clicks"] += fired
@@ -910,7 +1063,7 @@ class App(ctk.CTk):
         self.hover_state.pack(pady=(0, 12))
 
     def _build_farm(self, tab):
-        root = ctk.CTkScrollableFrame(tab, fg_color=BG, scrollbar_button_color=PILL)
+        root = self.farm_scroll = ctk.CTkScrollableFrame(tab, fg_color=BG, scrollbar_button_color=PILL)
         root.pack(fill="both", expand=True)
         card = self._section(root, "Auto Farm")
         self.farm_btn = self._big_toggle(card, self.btn_farm)
@@ -943,18 +1096,21 @@ class App(ctk.CTk):
                 ).pack(anchor="w", padx=14, pady=2)
         ctk.CTkLabel(box, text="", height=4).pack()
 
-        rare_card = self._section(root, "Target rarities")
-        rbox = ctk.CTkFrame(rare_card, fg_color=CARD)
-        rbox.pack(fill="x", padx=8, pady=8)
-        rbox.grid_columnconfigure((0, 1), weight=1)
-        self.rare_vars = {}
-        for i, name in enumerate(RARITY_RANGES):
-            v = ctk.BooleanVar(value=(name in cfg["rarities"]))
-            self.rare_vars[name] = v
-            ctk.CTkCheckBox(rbox, text=name, variable=v,
+        self.rare_vars = self._tick_list(root, "Target rarities", RARITY_RANGES, "rarities")
+        self.world_vars = self._tick_list(root, "Worlds (none ticked = best one)", WORLD_SHAPES, "worlds")
+
+    def _tick_list(self, root, title, names, key):
+        box = ctk.CTkFrame(self._section(root, title), fg_color=CARD)
+        box.pack(fill="x", padx=8, pady=8)
+        box.grid_columnconfigure((0, 1), weight=1)
+        ticks = {n: ctk.BooleanVar(value=(n in cfg[key])) for n in names}
+        for i, name in enumerate(names):
+            ctk.CTkCheckBox(box, text=name, variable=ticks[name],
                 text_color=TEXT, font=F(11),
                 fg_color=ACCENT, hover_color=ACCENT,
-                command=self._save_rarities).grid(row=i//2, column=i%2, sticky="w", padx=8, pady=3)
+                command=lambda: self._save_sub(key, [n for n, v in ticks.items() if v.get()])
+                ).grid(row=i//2, column=i%2, sticky="w", padx=8, pady=3)
+        return ticks
 
     def _build_keys(self, root):
         ctk.CTkLabel(root, text="Click Rebind, then press any key or mouse button.",
@@ -986,9 +1142,6 @@ class App(ctk.CTk):
         toggle_farm()
     def _save_sub(self, key, val):
         cfg[key] = val; save_cfg(cfg)
-    def _save_rarities(self):
-        cfg["rarities"] = [n for n, v in self.rare_vars.items() if v.get()]
-        save_cfg(cfg)
     def clear_key(self, feat):
         cfg[feat] = ""; save_cfg(cfg); rebuild_hotkeys()
         self.key_labels[feat].configure(text="—")
