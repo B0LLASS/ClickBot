@@ -137,30 +137,108 @@ EQUIP_GREEN  = (np.array([42, 110, 150]), np.array([62, 255, 255]))
 PAW_ORANGE   = (np.array([15, 160, 200]), np.array([30, 255, 255]))
 PAW_BLUE     = (np.array([100, 200, 180]), np.array([115, 255, 255]))
 
-def find_purple_circle(hsv):
-    LOW  = np.array([125,  70,  70])
-    HIGH = np.array([160, 255, 255])
-    m = cv2.inRange(hsv, LOW, HIGH)
-    m = cv2.morphologyEx(m, cv2.MORPH_OPEN,  np.ones((3,3), np.uint8))
-    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((5,5), np.uint8))
-    cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    best, best_a = None, 0
-    for c in cnts:
-        a = cv2.contourArea(c)
-        if a < 300 or a > 80000: continue
-        p = cv2.arcLength(c, True)
-        if p == 0: continue
-        if 4*np.pi*a/(p*p) < 0.45: continue
-        x, y, bw, bh = cv2.boundingRect(c)
-        if bh == 0 or bw == 0: continue
-        if not (0.75 < bw/bh < 1.35): continue
-        if a / (bw*bh) < 0.55: continue
-        if a > best_a:
-            M = cv2.moments(c)
-            if M["m00"] == 0: continue
-            best_a = a
-            best = (int(M["m10"]/M["m00"]), int(M["m01"]/M["m00"]))
+circle_sizes = (0.055, 0.063, 0.071, 0.076, 0.082, 0.090)   # radius as a part of the screen height
+_circle_kernels = {}
+
+def find_purple_circle(hsv, sizes=circle_sizes):
+    """The spot most like the 2x circle: (score, x, y, size), positions in parts of the height.
+
+    Looks for the whole picture: purple disc, black rim, yellow hand, no purple around it.
+    A clear circle scores above 1.0, a half covered one 0.55 to 0.8."""
+    h, w = hsv.shape[:2]
+    small = cv2.resize(hsv, (round(w * 360 / h), 360), interpolation=cv2.INTER_AREA)
+    fill = cv2.inRange(small, np.array([129, 85, 75]), np.array([143, 190, 255])).astype(np.float32) / 255
+    hand = cv2.inRange(small, np.array([18, 90, 80]), np.array([28, 190, 255])).astype(np.float32) / 255
+    dark = (small[..., 2] < 70).astype(np.float32)
+    best = (0.0, 0.0, 0.0, 0.0)
+    for size in sizes:
+        if size not in _circle_kernels:
+            n = int(360 * size * 1.45)
+            y, x = np.mgrid[-n:n+1, -n:n+1]
+            d = np.hypot(x, y) / (360 * size)
+            parts = (d < 0.90, (d > 0.97) & (d < 1.08), (d > 1.15) & (d < 1.42))
+            _circle_kernels[size] = [(k / k.sum()).astype(np.float32) for k in parts]
+        inside, rim, around = _circle_kernels[size]
+        score = (cv2.filter2D(fill + 0.5 * hand, -1, inside, borderType=cv2.BORDER_CONSTANT)
+                 + 0.6 * cv2.filter2D(dark, -1, rim, borderType=cv2.BORDER_CONSTANT)
+                 - 0.8 * cv2.filter2D(fill, -1, around, borderType=cv2.BORDER_CONSTANT))
+        _, top, _, (x, y) = cv2.minMaxLoc(score)
+        if top > best[0]: best = (float(top), x / 360, y / 360, size)
     return best
+
+class CircleCoach:
+    """Times the 2x circles and learns from the ones that were missed.
+
+    A clear circle is always followed. A doubtful one is tried once: when it goes away after
+    being clicked it was real, and that spot needs less proof next time. When it stays it was
+    something else, and the spot is left alone."""
+    clear, doubtful = 0.90, 0.52
+
+    def __init__(self, path=None):
+        self.path = path
+        self.data = {"spots": [], "gaps": [], "size": None, "caught": 0, "missed": 0}
+        try:
+            with open(path, encoding="utf-8") as f: self.data.update(json.load(f))
+        except Exception: pass
+        self.pause()
+
+    def pause(self):
+        """Forget what is on screen: the bot was off or a popup was in the way."""
+        self.now, self.last_seen, self.bad, self.began = None, None, [], None
+
+    def _near(self, spots, x, y):
+        return next((s for s in spots if abs(s[0]-x) < 0.08 and abs(s[1]-y) < 0.08), None)
+
+    def step(self, t, found, pointer, width):
+        """Returns (x, y) to go to, or None. Sizes and positions are in parts of the height."""
+        score, x, y, size = found
+        if self.began is None: self.began = t
+        spots, cur = self.data["spots"], self.now
+        # Doubtful ones only in the middle, away from the shop and Robux buttons at the sides.
+        middle = 0.15 * width < x < 0.75 * width and 0.12 < y < 0.75
+        ok = score >= self.clear or score >= self.doubtful and middle and not self._near(self.bad, x, y)
+        if ok and score < self.clear and t - self.began < 1.0:
+            self.bad.append([x, y]); ok = False   # was there before we started, so not a popup
+        if cur and (not ok or abs(cur["x"]-x) + abs(cur["y"]-y) > 0.05) and (ok or t - cur["last"] > 0.3):
+            self._ended(cur)
+            cur = self.now = None
+        if not ok: return None
+        if cur is None:
+            cur = self.now = {"x": x, "y": y, "since": t, "best": 0.0, "touched": None}
+        cur.update(last=t, best=max(cur["best"], score))
+        if score >= self.clear: self.data["size"] = size
+        known = self._near(spots, x, y)
+        if cur["touched"] is None and np.hypot(pointer[0]-x, pointer[1]-y) < size * 0.9: cur["touched"] = t
+        if cur["best"] < self.clear:
+            if cur["touched"] is not None and t - cur["touched"] > 1.5:
+                self.bad.append([x, y])          # still there after clicking: not a circle
+                if known: spots.remove(known)
+                self.now = None
+                return None
+            if not known and t - cur["since"] < 0.4: return None
+        return x, y
+
+    def _ended(self, cur):
+        if cur["touched"] is None and cur["best"] < self.clear: return     # never knew what it was
+        caught = cur["touched"] is not None
+        self.data["caught" if caught else "missed"] += 1
+        if (not caught or cur["best"] < self.clear) and not self._near(self.data["spots"], cur["x"], cur["y"]):
+            self.data["spots"] = (self.data["spots"] + [[round(cur["x"], 3), round(cur["y"], 3)]])[-40:]
+        if self.last_seen is not None:
+            self.data["gaps"] = (self.data["gaps"] + [round(cur["since"] - self.last_seen, 2)])[-50:]
+        self.last_seen = cur["since"]
+        if self.path:
+            try:
+                with open(self.path, "w", encoding="utf-8") as f: json.dump(self.data, f)
+            except OSError: pass
+
+    def text(self, t):
+        d = self.data
+        out = f"reached {d['caught']}  missed {d['missed']}  spots learned {len(d['spots'])}"
+        if len(d["gaps"]) >= 3:
+            gap = float(np.median(d["gaps"]))
+            out = f"one every ~{gap:.1f}s" + (f", next in ~{max(0.0, self.last_seen + gap - t):.0f}s" if self.last_seen else "") + "\n" + out
+        return out
 
 def modal_open(hsv):
     h, w = hsv.shape[:2]
@@ -625,6 +703,7 @@ state = {
     "farm_phase": "idle",
     "clicks":     0,
     "detected":   False,
+    "circle_text": "",
     "error":      "",
 }
 state_lock = threading.Lock()
@@ -710,46 +789,48 @@ def rebuild_hotkeys():
             _hotkey_mode["keys"][cfg["farm_key"]] = toggle_farm
 
 # ---------- workers ----------
+coach = CircleCoach(os.path.join(HERE, "circles.json"))
+
 def hover_worker():
-    prev, stable = None, 0
+    looks = 0
     while not stop_flag.is_set():
         with state_lock:
             on = state["hover_on"]
-        if not on:
-            with state_lock:
-                state["focused"] = False
-                state["detected"] = False
-            time.sleep(0.1); continue
-        focused = focus_roblox_window()
+        focused = on and focus_roblox_window()
         with state_lock: state["focused"] = focused
         if not focused:
+            coach.pause()
             with state_lock: state["detected"] = False
-            time.sleep(0.2); continue
+            time.sleep(0.2 if on else 0.1); continue
         shot, ox, oy = grab_frame()
-        if shot is None: time.sleep(0.15); continue
+        if shot is None: time.sleep(0.05); continue
         hsv = cv2.cvtColor(shot, cv2.COLOR_BGR2HSV)
         with state_lock:
             state["last_shot"] = shot
             state["last_hsv"]  = hsv
         if modal_open(hsv):
+            coach.pause()
             with state_lock: state["detected"] = False
             time.sleep(0.15); continue
-        hit = find_purple_circle(hsv)
-        with state_lock: state["detected"] = hit is not None
-        if hit is None: stable = 0
-        elif prev is None: stable = 1
-        elif abs(hit[0]-prev[0]) < 60 and abs(hit[1]-prev[1]) < 60: stable += 1
-        else: stable = 1
-        prev = hit
-        if hit: hit = (hit[0] + ox, hit[1] + oy)
-        if hit and stable >= 2:
-            cx, cy = cursor()
+        h, w = hsv.shape[:2]
+        looks += 1
+        # Once the size is known, only check that one, and all of them now and then.
+        size = coach.data["size"]
+        found = find_purple_circle(hsv, (size,) if size and looks % 20 else circle_sizes)
+        cx, cy = cursor()
+        now = time.time()
+        spot = coach.step(now, found, ((cx - ox) / h, (cy - oy) / h), w / h)
+        with state_lock:
+            state["detected"] = spot is not None
+            state["circle_text"] = coach.text(now)
+        if spot:
+            hit = int(spot[0] * h) + ox, int(spot[1] * h) + oy
             if abs(cx - hit[0]) > 25 or abs(cy - hit[1]) > 25:
                 human_move((hit[0] + random.randint(-3, 3),
                             hit[1] + random.randint(-3, 3)))
             else:
                 hid_move(1, 0); time.sleep(0.01); hid_move(-1, 0)
-        time.sleep(0.15)
+        time.sleep(0.04)
 
 def _hold_key(key):
     """Hold W or S, or nothing."""
@@ -1424,6 +1505,7 @@ class App(ctk.CTk):
             foc = state["focused"]; det = state["detected"]
             ph = state["farm_phase"]
             clks = state["clicks"]; err = state["error"]
+            circles = state["circle_text"]
         self.hover_btn.configure(
             text="ON" if hov else "OFF",
             fg_color="#16a34a" if hov else PILL)
@@ -1434,9 +1516,9 @@ class App(ctk.CTk):
             if not foc:
                 self.hover_state.configure(text="can't find Roblox, open the game", text_color="#888")
             elif det:
-                self.hover_state.configure(text="hovering purple button", text_color="#39d353")
+                self.hover_state.configure(text="hovering purple button\n" + circles, text_color="#39d353")
             else:
-                self.hover_state.configure(text="armed, scanning", text_color="#2aa0ff")
+                self.hover_state.configure(text="armed, scanning\n" + circles, text_color="#2aa0ff")
         else:
             self.hover_state.configure(text="off", text_color="#777")
         color = "#39d353" if any(w in ph for w in ("walk","equip","paw","continue","shoot")) \

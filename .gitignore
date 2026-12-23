@@ -8,3 +8,5 @@ __pycache__/
 *.spec
 .remember/
 test_scope.py
+test_circle.py
+circles.json
