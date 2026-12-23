@@ -55,7 +55,7 @@ def main():
                "Check your internet, then try again.")
         try:
             import tkinter.messagebox as mb
-            mb.showerror("ClickBot", msg)
+            mb.showerror("Cheating Chuds", msg)
         except Exception:
             print(msg); input("Press Enter to exit...")
         return

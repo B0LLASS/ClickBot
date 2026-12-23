@@ -3,9 +3,9 @@ cd /d "%~dp0"
 python -m pip install --upgrade pyinstaller numpy opencv-python bettercam customtkinter psutil pynput comtypes || goto :fail
 if exist dist rmdir /s /q dist
 if exist build rmdir /s /q build
-if exist ClickBot.spec del ClickBot.spec
+if exist "Cheating Chuds.spec" del "Cheating Chuds.spec"
 
-python -m PyInstaller --onefile --noconsole --name ClickBot ^
+python -m PyInstaller --onefile --noconsole --name "Cheating Chuds" ^
   --collect-all customtkinter ^
   --collect-all bettercam ^
   --collect-all cv2 ^
@@ -17,7 +17,7 @@ python -m PyInstaller --onefile --noconsole --name ClickBot ^
 
 echo.
 echo === Build OK ===
-echo Send this file to your friend: %cd%\dist\ClickBot.exe
+echo Send this file to your friend: %cd%\dist\Cheating Chuds.exe
 pause
 exit /b 0
 

@@ -585,7 +585,7 @@ def F(size, weight="normal"):
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("ClickBot")
+        self.title("Cheating Chuds")
         self.geometry("400x640+40+40")
         self.attributes("-topmost", True)
         self.configure(fg_color=BG)
@@ -598,7 +598,7 @@ class App(ctk.CTk):
         for c in TRAFFIC:
             ctk.CTkLabel(lights, text="", fg_color=c, corner_radius=8,
                          width=14, height=14).pack(side="left", padx=3)
-        ctk.CTkLabel(header, text="ClickBot",
+        ctk.CTkLabel(header, text="Cheating Chuds",
                      font=F(14, "bold"), text_color=TEXT).pack(side="left", padx=12)
         self.status_pill = ctk.CTkLabel(header, text="  idle  ",
                                         fg_color=PILL, corner_radius=12,
