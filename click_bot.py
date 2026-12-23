@@ -841,11 +841,47 @@ def _hold_key(key):
 
 def _hold_w(on): _hold_key("w" if on else None)
 
-nav = {"seen": 0.0, "off": 0.0, "turns": 0, "near": False}
+nav = {"seen": 0.0, "off": 0.0, "turns": 0, "near": False,
+       "kind": None, "turned": 0.0, "found": None, "sure": 0, "tried": None}
+
+class Routes:
+    """Remembers how far to turn to face the ledge, for each place a walk starts from.
+
+    Turns are seconds of the arrow key, right is above zero."""
+    def __init__(self, path):
+        self.path, self.data = path, {}
+        try:
+            with open(path, encoding="utf-8") as f: self.data = json.load(f)
+        except Exception: pass
+
+    def get(self, kind):
+        return float(np.median(self.data[kind])) if self.data.get(kind) else None
+
+    def learn(self, kind, turned):
+        self.data[kind] = (self.data.get(kind, []) + [round(turned, 2)])[-5:]
+        self.save()
+
+    def failed(self, kind, turned):
+        """The walk did not get there: drop the learned way, or avoid what looked like the ledge."""
+        if not self.data.pop(kind, None) and turned is not None:
+            self.data["not " + kind] = (self.data.get("not " + kind, []) + [round(turned, 2)])[-3:]
+        self.save()
+
+    def save(self):
+        try:
+            with open(self.path, "w", encoding="utf-8") as f: json.dump(self.data, f)
+        except OSError: pass
+
+routes = Routes(os.path.join(HERE, "routes.json"))
 
 def turn_camera(direction, seconds):
     k = KbKey.right if direction > 0 else KbKey.left
     kbd.press(k); time.sleep(seconds); kbd.release(k)
+
+def turn(seconds):
+    if abs(seconds) < 0.02: return
+    turn_camera(seconds, abs(seconds))
+    nav["turned"] += seconds
 
 def reset_character():
     """Roblox's own shortcut: menu, Reset Character, confirm."""
@@ -853,28 +889,49 @@ def reset_character():
     if not roblox_focused(): return
     for key, wait in ((KbKey.esc, 0.6), ("r", 0.5), (KbKey.enter, 0.5)):
         kbd.press(key); time.sleep(0.06); kbd.release(key); time.sleep(wait)
-    nav.update(seen=0.0, off=0.0, turns=0, near=False)
+
+def start_walk(kind):
+    """A new walk to the ledge: face where it was the last times, without moving."""
+    _hold_w(False)
+    nav.update(seen=0.0, turns=0, near=False, kind=kind, turned=0.0, found=None, sure=0, tried=None)
+    turn(routes.get(kind) or 0.0)
+
+def walk_arrived(now):
+    """The scope opened. When that came from this walk, remember the way."""
+    if nav["kind"] and nav["found"] is not None and now - nav["seen"] < 8:
+        routes.learn(nav["kind"], nav["found"])
+    nav.update(kind=None, found=None, sure=0)
 
 def walk_step(hsv, now):
     """Walk onto the orange ledge, which opens the scope. Returns the phase."""
-    w = hsv.shape[1]
+    h, w = hsv.shape[:2]
     strip = find_orange_strip(hsv)
+    known = routes.get(nav["kind"])
+    if strip and nav["kind"] and nav["turns"] < 30 and nav["found"] is None:
+        # Pen signs look like the ledge too. Skip what is not where the ledge was the last times,
+        # and what turned out wrong before. After a full circle anything goes.
+        side = nav["turned"] + (strip[0]/w - 0.5) * 0.6
+        if known is not None: wrong = abs(side - known) > 0.6
+        else: wrong = any(abs(side - bad) < 0.35 for bad in routes.data.get("not " + nav["kind"], []))
+        if wrong: strip = None
     if strip:
         off = strip[0] / w - 0.5
-        near = strip[1] > hsv.shape[0] * 0.6
-        nav.update(seen=now, off=off, turns=0, near=near)
-        if abs(off) > 0.06 and strip[1] < hsv.shape[0] * 0.82: turn_camera(off, min(0.25, abs(off) * 0.6))
-        _hold_w(near or abs(off) < 0.3)
-        return "walk: to orange strip"
-    if now - nav["seen"] < (5.0 if nav["near"] else 2.0) and (nav["near"] or abs(nav["off"]) < 0.3):
+        under = strip[1] > h * 0.82              # at the feet, turning does not help any more
+        nav.update(seen=now, off=off, turns=0, near=strip[1] > h * 0.6, sure=nav["sure"] + 1)
+        if abs(off) > 0.06 and not under: turn(float(np.sign(off)) * min(0.25, abs(off) * 0.6))
+        go = nav["sure"] >= 3 and (under or abs(off) < 0.15)       # face it first, then walk
+        if go and nav["found"] is None: nav["found"] = nav["tried"] = nav["turned"]
+        _hold_w(go)
+        return "walk: to orange strip" if go else "turning to orange strip"
+    if nav["found"] is not None and now - nav["seen"] < (5.0 if nav["near"] else 2.0):
         # The ledge slides under the character just before the scope opens.
         _hold_w(True)
         return "walk: stepping on"
-    nav["turns"] += 1
+    nav["turns"] += 1; nav["sure"] = 0; nav["found"] = None
     if nav["turns"] % 30 == 0:
         _hold_w(True); time.sleep(0.8)           # full circle, nothing seen: move on
     _hold_w(False)
-    turn_camera(nav["off"] or 1, 0.12)
+    turn(0.12 if (known or nav["off"] or 1) > 0 else -0.12)
     return "search: looking for strip"
 
 sign_heights = (0.40, 0.36, 0.32)   # where to hold the MAX RANGE sign; smaller aims lower
@@ -1167,6 +1224,7 @@ def farm_worker():
     last_click_t = 0.0
     need_equip, paw_t = False, 0.0
     walk_t, caught_t, shot_t, sell_t, sell_at = 0.0, 0.0, 0.0, 0.0, None
+    walk_kind = None                             # where the next walk starts from
     while not stop_flag.is_set():
         with state_lock:
             on = state["farm_on"]
@@ -1220,9 +1278,10 @@ def farm_worker():
                     time.sleep(0.1); continue
         if cfg["sub_continue"] and find_continue_prompt(hsv):
             _hold_w(False)
-            if click_at((w//2, h//2), "continue"): need_equip, paw_t, caught_t = True, 0.0, now
+            if click_at((w//2, h//2), "continue"): need_equip, paw_t, caught_t, walk_kind = True, 0.0, now, "hatch"
             time.sleep(0.15); continue
         if cfg["sub_shoot"] and scope_active(hsv):
+            walk_arrived(now); walk_kind = None
             phase, fired = scope_step(hsv, cfg["rarities"], now, cfg["worlds"])
             with state_lock:
                 state["farm_phase"] = phase
@@ -1239,7 +1298,7 @@ def farm_worker():
             if click_at(leave, "leaving training area"):
                 time.sleep(0.8)
                 turn_camera(nav["off"] or 1, 0.4)    # face away, or W walks straight back in
-                nav.update(seen=0.0, turns=0, near=False)
+                nav.update(seen=0.0, turns=0, near=False, kind=None, found=None, sure=0)
             time.sleep(0.1); continue
         equip = find_equip_best(hsv)
         if need_equip and equip and cfg["sub_equip"]:
@@ -1264,8 +1323,13 @@ def farm_worker():
             if now - walk_t > 15:
                 with state_lock: state["farm_phase"] = "stuck: resetting character"
                 reset_character()
-                walk_t = 0.0
+                if nav["kind"]: routes.failed(nav["kind"], nav["tried"])
+                walk_t, walk_kind = 0.0, "reset"
                 time.sleep(5); continue
+            if walk_kind:
+                with state_lock: state["farm_phase"] = "turning to where the strip was"
+                start_walk(walk_kind); walk_kind = None
+                time.sleep(0.1); continue
             phase = walk_step(hsv, now)
             with state_lock: state["farm_phase"] = phase
             time.sleep(0.05); continue
