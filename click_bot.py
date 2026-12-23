@@ -448,12 +448,20 @@ def read_world(hsv):
     return best
 
 def floor_rows(hsv, top, bottom):
-    """Usual colour of each 1% high row of floor, as rows of (hue, saturation, value)."""
+    """Main colour of each 1% high row of floor, as rows of (hue, saturation, value).
+
+    Takes the commonest hue in the row, so animals and trees in the way do not matter."""
     h, w = hsv.shape[:2]
     rows = []
     for y in np.arange(top, min(bottom, 0.80), 0.01):
-        band = hsv[int(h*y):int(h*(y+0.01)), int(w*0.36):int(w*0.64):3].reshape(-1, 3)
-        rows.append(np.median(band, axis=0) if len(band) else np.zeros(3))
+        band = hsv[int(h*y):int(h*(y+0.01)), int(w*0.33):int(w*0.67):3].reshape(-1, 3).astype(int)
+        band = band[(band[:, 1] > 40) & (band[:, 2] > 60)]
+        if len(band) < 30:
+            rows.append(rows[-1] if rows else np.zeros(3)); continue
+        count = np.bincount(band[:, 0], minlength=180)
+        near = sum(np.roll(count, k) for k in range(-4, 5))
+        main = band[np.abs((band[:, 0] - int(near.argmax()) + 90) % 180 - 90) <= 5]
+        rows.append(np.median(main, axis=0))
     return np.array(rows, dtype=float).reshape(-1, 3)
 
 def colour_steps(rows):
@@ -470,29 +478,29 @@ def find_floor(hsv, sign):
     if sign is None:                             # no wall: the floor just below the crosshair
         start, top = 0.54, -1.0
     else:
-        near_sign = colour_steps(floor_rows(hsv, sign + 0.05, sign + 0.15))
-        if len(near_sign) < 4 or near_sign.max() < 40: return None
-        edge = int(np.flatnonzero(near_sign > 0.5 * near_sign.max())[0])
-        while edge + 1 < len(near_sign) and near_sign[edge + 1] > near_sign[edge]: edge += 1
-        start = sign + 0.05 + 0.01 * (edge + 2)
+        start = sign + 0.10                      # usual place, when an animal hides the edge
+        steps = colour_steps(floor_rows(hsv, sign + 0.05, sign + 0.15))
+        if len(steps) >= 4 and steps.max() >= 40:
+            edge = int(np.flatnonzero(steps > 0.5 * steps.max())[0])
+            while edge + 1 < len(steps) and steps[edge + 1] > steps[edge]: edge += 1
+            start = sign + 0.05 + 0.01 * (edge + 2)
         top = start - 0.01 - sign
     rows = floor_rows(hsv, start, 0.80)
     first = 0
-    while len(rows) - first >= 3:
-        hue, sat = [float(np.median(rows[first:first+3, k])) for k in (0, 1)]
-        end = len(rows)
-        for k in range(first + 2, len(rows)):
-            off = abs((rows[k, 0] - hue + 90) % 180 - 90)
-            if off > 9 or rows[k, 1] - rows[k-2, 1] > 35:    # a floor fades paler, a rise is a new world
-                end = k
-                break
-        if end - first >= 3:
-            if sat < 40: return None
-            if first: top = start + 0.01 * first - (sign or 0.0)
-            bottom = 1.0 if end == len(rows) else start + 0.01 * (end - 1) - (sign or 0.0)
-            return hue, sat, top, bottom
-        first = end if end > first + 2 else first + 1        # only the border line between two worlds
-    return None
+    for k in range(1, len(rows) - 4):
+        if k <= first: continue
+        before, after = np.median(rows[max(first, k-3):k], axis=0), rows[k+1:k+5]
+        new = np.median(after, axis=0)
+        hue = np.abs((after[:, 0] - before[0] + 90) % 180 - 90)
+        # A new floor is a change that lasts. Floors fade paler up close, so only a rise counts.
+        if (hue > 9).all() or (after[:, 1] - before[1] > 30).all() and np.ptp(after[:, 1]) < 40:
+            if k - first >= 3:
+                floor = np.median(rows[first:first+3], axis=0)
+                return float(floor[0]), float(floor[1]), top, start + 0.01 * k - (sign or 0.0)
+            first = k + 1                        # only the border line between two worlds
+    if len(rows) - first < 3: return None
+    floor = np.median(rows[first:first+3], axis=0)
+    return float(floor[0]), float(floor[1]), top, 1.0
 
 FLOOR_LOOKS = {              # hue and saturation limits of floors that look alike
     "Kingdom": (80, 95, 185, 255),
@@ -502,12 +510,6 @@ FLOOR_LOOKS = {              # hue and saturation limits of floors that look ali
 def right_look(floor, world):
     low, high, pale, strong = FLOOR_LOOKS.get(world, (0, 180, 0, 255))
     return low <= floor[0] <= high and pale <= floor[1] <= strong
-
-def on_floor(patch, floor):
-    """Share of a patch that has this floor's colour."""
-    if patch.size == 0: return 0.0
-    off = np.abs((patch[..., 0].astype(int) - floor[0] + 90) % 180 - 90)
-    return float(((off <= 7) & (np.abs(patch[..., 1].astype(int) - floor[1]) <= 45)).mean())
 
 RARITY_SHAPES = {    # game font, capital letters 28 rows high
     "Common": (30, 185, "AB/gAAf8AA8AAA+B4AAB8AA/4AB4AA8Af/4AD/+AD+AAD+H8AAH8AH/8AH8AH8B//8Af//AH8AAP8P4AAf4A//+AP4AP4P//8B///AP8AAf4f4AA/wD//+Af4Afw///4H///Af8AB/w/4AD/gP//+A/4A/j///wf///A/8AH/h/4AP/A///+B/4B/P///h////B/4Af/D/wA/+D///+D/wD+f+B+D/wf+D/4A/+H/wB/8H/g/8H/wH9/wA4P+AP+H/4D/8P/wH/4f8Af8P/wP7/AAAf4AP8P/4P/4f/wf/w/wAf4f/gf/8AAA/gAP8f/w//w//h//h/AAf4//g//4AAD/AAf4//x//h//j//H+AA/x//h//gAAH8AAfx//3//D//v/+P4AA/j//j//AAAP4AA/j///7+H///38fwAB/H//H/+AAAfwAB/H9//38P7//v4/gAD+P7/P/8AAA/gAD+P5//P4fz/+fx/AAH8fz/f/4AAB/AAH8fz/8fw/n/4/j+AAP4/n///4AAD/AAP4/j/4/h/H/x/H+AAfx/H///wAAH+AA/x/D/h/D+H/D+P8AB/j+H/+/wAAH8AB/D+D+D+H8H8H8P4AD+H8H/9/gAQP8AH+H8H4H8P4PwP4f4AP8P4P/7/wDwf8Af8P4DgP4fwHAfw/4A/4fwP/z/4fwf+D/wfwAAfw/gAA/g/8H/g/gP/j///w////A/gAA/h/AAB/B///+B/AP/H///g///+B/AAB/D+AAD+B///8D+Af+H///A///4D+AAD+H8AAH8B///wH8Af8D//8A///gH8AAH8P4AAP4B///AP4Af4D//wA//+AP4AAP4fwAAfwB//8AfwAfwB/+AAf/wAfgAAPw/AAAfgA//gA/AA/gAfwAAH+AAEAAAEAIAAAIAAP8AAYAAcA=="),
@@ -546,7 +548,7 @@ def _rarity_word(name, size):
 def rarity_scores(hsv, sizes):
     """[(match up to 1, rarity, size)], best first, for the label over the crosshair."""
     h, w = hsv.shape[:2]
-    view = hsv[int(h*0.33):int(h*0.497), int(w*0.42):int(w*0.58), 2]
+    view = hsv[int(h*0.30):int(h*0.497), int(w*0.42):int(w*0.58), 2]
     view = cv2.resize(view, None, fx=960/w, fy=960/w, interpolation=cv2.INTER_AREA).astype(np.float32)
     square, found = view * view, []
     for name in RARITY_SHAPES:
@@ -802,7 +804,8 @@ def new_hunt():
     return {"mode": "probe", "wait": 0.0, "gain": 1.0, "probe": 30, "still": None,
             "pos": [0.0, 0.0], "targets": [], "look": 0, "seen": None, "shots": 0, "skip": 0.0,
             "travel": "up", "world": None, "since": 0.0, "last": 0.0, "knob": 0.0,
-            "glide": None, "sign": None, "floor": None, "feet": None, "tries": 0}
+            "glide": None, "sign": None, "floor": None, "feet": None, "tries": 0,
+            "hold": 0.0, "want": None}
 
 hunt = new_hunt()
 
@@ -834,7 +837,7 @@ def glide_step(height):
     """One small part of the glide: quick at first, easing to a stop."""
     dx, dy = hunt["glide"]
     left = (dx*dx + dy*dy) ** 0.5
-    step = min(left, max(6.0, min(left * 0.35, height * 0.07)))
+    step = min(left, max(6.0, min(left * 0.35, height * 0.055)))
     mx, my = [round(v * step / max(left, 1e-6) / hunt["gain"]) for v in (dx, dy)]
     if mx or my:
         hid_move(mx, my)
@@ -895,35 +898,70 @@ def travel_step(hsv, knob, worlds, now):
 def feet_ok(hsv, x, feet):
     """True when something at x with its feet at this height (0 to 1) stands on the wanted floor."""
     floor = hunt["floor"]
-    if floor is None: return False
-    base = 0.0
-    if hunt["travel"] == "top":
-        if hunt["sign"] is None: return False
-        base = hunt["sign"]
+    if floor is None or hunt["travel"] == "top" and hunt["sign"] is None: return False
+    base = hunt["sign"] if hunt["travel"] == "top" else 0.0
     if not base + floor[2] < feet < base + floor[3]: return False
+    look = FLOOR_LOOKS.get(hunt["want"])
+    if look is None: return True
+    # Kingdom and Myth look alike, so there also check the floor right beside the feet.
     h, w = hsv.shape[:2]
-    y0, y1 = int(h * (feet - 0.012)), int(h * (feet + 0.012))
-    beside = [hsv[y0:y1, int(max(0, x + w*a)):int(max(0, x + w*b))] for a, b in ((-0.06, -0.02), (0.02, 0.06))]
-    return max(on_floor(p, floor) for p in beside) > 0.4
-
-def clear_below(hsv, feet):
-    """True when bare floor shows right under these feet. A body there means a nearer animal
-    from another world is standing in front."""
-    h, w = hsv.shape[:2]
-    rows = hsv[int(h*(feet + 0.015)):int(h*(feet + 0.035))].astype(int)
-    if rows.size == 0: return False
-    under = rows[:, int(w*0.488):int(w*0.512)]
-    for a, b in ((0.44, 0.47), (0.53, 0.56)):
-        floor = np.median(rows[:, int(w*a):int(w*b)].reshape(-1, 3), axis=0)
-        hue = np.abs((under[..., 0] - floor[0] + 90) % 180 - 90)
-        if ((hue <= 9) & (np.abs(under[..., 1] - floor[1]) <= 50)).mean() > 0.6: return True
+    y0, y1 = int(h * (feet - 0.005)), int(h * (feet + 0.02))
+    for a, b in ((-0.06, -0.02), (0.02, 0.06)):
+        patch = hsv[y0:y1, int(max(0, x + w*a)):int(max(0, x + w*b))].reshape(-1, 3)
+        if not len(patch): continue
+        good = (patch[:, 0] >= look[0]) & (patch[:, 0] <= look[1]) & (patch[:, 1] >= look[2]) & (patch[:, 1] <= look[3])
+        if good.mean() > 0.4: return True
     return False
 
-def in_world(hsv):
-    """True when the picked animal is under the crosshair and still on the wanted floor."""
-    if hunt["feet"] is None or hunt["glide"]: return False
-    feet = 0.5 + hunt["feet"]
-    return feet_ok(hsv, hsv.shape[1] / 2, feet) and clear_below(hsv, feet)
+def find_feet(hsv):
+    """Where the animal under the crosshair ends and bare floor starts (0 to 1), or None.
+
+    Works on animals standing still. Needs 3% of floor in a row, so gaps between legs do not count."""
+    h, w = hsv.shape[:2]
+    clear = 0
+    for y in np.arange(0.50, 0.72, 0.01):
+        rows = hsv[int(h*y):int(h*(y+0.01)), int(w*0.43):int(w*0.57)].astype(int)
+        n = rows.shape[1]
+        under = rows[:, int(n*0.42):int(n*0.58)]
+        bare = False
+        for a, b in ((0.0, 0.22), (0.78, 1.0)):
+            floor = np.median(rows[:, int(n*a):int(n*b)].reshape(-1, 3), axis=0)
+            hue = np.abs((under[..., 0] - floor[0] + 90) % 180 - 90)
+            bare = bare or ((hue <= 9) & (np.abs(under[..., 1] - floor[1]) <= 50)).mean() > 0.6
+        clear = clear + 1 if bare else 0
+        if clear == 3: return y - 0.02
+    return None
+
+def update_floor(hsv, worlds):
+    """Take a new floor reading. Keeps the last good one when an animal blocks the view."""
+    if hunt["travel"] == "top" and hunt["sign"] is None: return
+    floor = find_floor(hsv, None if hunt["travel"] == "there" else hunt["sign"])
+    world = worlds[0] if len(worlds) == 1 else hunt["world"]
+    hunt["want"] = world
+    if floor is not None and right_look(floor, world): hunt["floor"] = floor
+
+def why_not(hsv):
+    """Why the animal under the crosshair must not be shot, or None when it is good."""
+    if hunt["floor"] is None: return "floor not found"
+    if hunt["travel"] == "top" and hunt["sign"] is None: return "range sign not found"
+    feet = find_feet(hsv)
+    if feet is None: return "feet not found"
+    base = hunt["sign"] if hunt["travel"] == "top" else 0.0
+    if feet <= base + hunt["floor"][2]: return "behind the range wall"
+    if feet >= base + hunt["floor"][3]: return "in a nearer world"
+    return None if feet_ok(hsv, hsv.shape[1] / 2, feet) else "wrong floor colour"
+
+skips = {"n": 0}
+
+def save_skip(hsv, name, why):
+    """Keep the last few pictures of a ticked rarity that was passed over, with the reason."""
+    folder = os.path.join(HERE, "debug")
+    os.makedirs(folder, exist_ok=True)
+    img = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+    sign, floor = hunt["sign"], hunt["floor"]
+    cv2.putText(img, f"{name}: {why}  sign {sign}  floor {floor}", (20, img.shape[0] - 20), 0, 0.6, (0, 255, 255), 2)
+    cv2.imwrite(os.path.join(folder, f"skipped_{skips['n'] % 6}.png"), img)
+    skips["n"] += 1
 
 def scope_step(hsv, rarities, now, worlds=()):
     """One look through the scope. Returns (phase, fired)."""
@@ -942,21 +980,34 @@ def scope_step(hsv, rarities, now, worlds=()):
 
     sign = max_range_height(hsv) if hunt["glide"] is None else None
     if sign is not None: hunt["sign"] = sign
-    seen = None
-    if hunt["feet"] is not None and not hunt["glide"] and now >= max(hunt["wait"], hunt["skip"]):
-        seen = find_rarity(hsv, RARITY_SHAPES)
-    if seen in rarities and in_world(hsv):
-        if hunt["seen"] == seen:
-            hunt["seen"] = None
-            hunt["shots"] += 1
-            if hunt["shots"] >= 3:               # shots are not landing, try another animal
-                hunt.update(shots=0, skip=now + 1.0, mode="look", targets=[], feet=None)
-            hid_lclick()
-            return f"shoot:{seen}", True
-        hunt["seen"] = seen
-        return f"locking on:{seen}", False
-    hunt["seen"] = None
-    if seen: hunt.update(mode="visit", tries=9)  # not a wanted one: next animal
+    seen = find_rarity(hsv, RARITY_SHAPES) if now >= hunt["skip"] else None
+    if seen in rarities:
+        if not hunt["hold"] or hunt["glide"]:    # stop here, even in the middle of a glide
+            hunt.update(hold=hunt["hold"] or now, glide=None, wait=now + 0.03, seen=None, mode="visit", feet=0.0, tries=0)
+            return f"locking on:{seen}", False
+        if hunt["floor"] is None: update_floor(hsv, worlds)
+        why = why_not(hsv)
+        if why is None and now >= hunt["wait"]:
+            if hunt["seen"] == seen:
+                hunt.update(seen=None, hold=0.0)
+                hunt["shots"] += 1
+                if hunt["shots"] >= 3:           # shots are not landing, try another animal
+                    hunt.update(shots=0, skip=now + 1.0, mode="look", targets=[], feet=None)
+                hid_lclick()
+                return f"shoot:{seen}", True
+            hunt["seen"] = seen
+            return f"locking on:{seen}", False
+        if now - hunt["hold"] < 1.0:             # stay with it, the view may clear up
+            hunt["tries"] = 0
+        else:
+            save_skip(hsv, seen, why)
+            hunt.update(hold=0.0, skip=now + 0.4, tries=9, seen=None, mode="visit")
+            return f"skipped {seen}: {why}", False
+    elif seen:
+        hunt.update(hold=0.0, seen=None)
+        if hunt["glide"] is None: hunt.update(mode="visit", tries=9)   # not a wanted one: next animal
+    elif hunt["hold"] and now - hunt["hold"] > 1.5:
+        hunt.update(hold=0.0, seen=None)
     if hunt["glide"]:
         if glide_step(h): return label, False
         hunt["wait"] = now + 0.05
@@ -990,9 +1041,7 @@ def scope_step(hsv, rarities, now, worlds=()):
         scope_move(x, float(np.clip(y, -0.25*h, 0.25*h)))
         hunt.update(look=hunt["look"] + 1, mode="look", feet=None)
     elif mode == "look":
-        floor = find_floor(hsv, None if hunt["travel"] == "there" else hunt["sign"])
-        world = worlds[0] if len(worlds) == 1 else hunt["world"]
-        if floor is not None: hunt["floor"] = floor if right_look(floor, world) else None
+        update_floor(hsv, worlds)
         hunt.update(still=view, mode="spot", wait=now + 0.10)
     elif mode == "spot":
         x, y = hunt["pos"]
@@ -1008,7 +1057,8 @@ def scope_step(hsv, rarities, now, worlds=()):
     if hunt["mode"] == "follow":
         hunt.update(mode="visit", tries=hunt["tries"] + 1)
         near = [t for t in moving_animals(hunt["still"], view, scale)
-                if abs(t[0]) < 0.12*h and abs(t[1]) < 0.08*h and feet_ok(hsv, hsv.shape[1]/2 + t[0], 0.5 + t[2]/h)]
+                if abs(t[0]) < 0.12*h and abs(t[1]) < 0.08*h
+                and (hunt["hold"] or feet_ok(hsv, hsv.shape[1]/2 + t[0], 0.5 + t[2]/h))]
         if near:
             a, b, feet = near[0]
             hunt["feet"] = (feet - b) / h
