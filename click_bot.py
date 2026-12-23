@@ -267,11 +267,22 @@ def scope_active(hsv):
     pts = [(10, w//4), (10, w*3//4), (h-10, 10), (h-10, w-10), (h//2, 10), (h//2, w-10)]
     return all(hsv[y, x][2] < 40 for y, x in pts)
 
+def scope_range(hsv):
+    """Height of the W/S range knob: about 0.34 = max range, 0.65 = nearest world."""
+    h, w = hsv.shape[:2]
+    y0 = int(h*0.29)
+    bar = hsv[y0:int(h*0.70), int(w*0.02):int(w*0.075)]
+    red = ((bar[..., 0] <= 8) | (bar[..., 0] >= 172)) & (bar[..., 1] > 150) & (bar[..., 2] > 130)
+    cols = np.arange(red.shape[1])
+    span = np.where(red, cols, -1).max(axis=1) - np.where(red, cols, red.shape[1]).min(axis=1)
+    rows = np.flatnonzero(span > w*0.017)        # the knob is wider than the bar
+    return None if len(rows) < 4 else (y0 + rows.mean()) / h
+
 def find_rarity(hsv, enabled):
     # The game labels only the animal under the crosshair, just above centre.
     h, w = hsv.shape[:2]
     x0, x1 = int(w*0.465), int(w*0.535)
-    roi = hsv[int(h*0.43):int(h*0.492), x0:x1]
+    roi = hsv[int(h*0.40):int(h*0.492), x0:x1]
     dark = (roi[..., 2] < 50).astype(np.uint8)
     outlined = cv2.dilate(dark, np.ones((9, 9), np.uint8))
     mid = roi.shape[1] // 2
@@ -335,7 +346,7 @@ _cam_lock = threading.Lock()
 def grab_frame():
     """Roblox window contents plus its screen offset, or (None, 0, 0)."""
     global _cam
-    hwnd = find_roblox_hwnd()
+    hwnd = user32.GetForegroundWindow() if roblox_focused() else find_roblox_hwnd()
     if not hwnd: return None, 0, 0
     rect, origin = wintypes.RECT(), wintypes.POINT(0, 0)
     user32.GetClientRect(hwnd, ctypes.byref(rect))
@@ -444,6 +455,37 @@ def _hold_w(on):
     elif not on and walk_held["on"]:
         kbd.release('w'); walk_held["on"] = False
 
+aim = {"x": 0, "dir": 1, "row": 0, "seen": None}
+
+def scope_step(hsv, rarities):
+    """One look through the scope. Returns (phase, fired)."""
+    knob = scope_range(hsv)
+    if knob is None or knob > 0.36:
+        # Never shoot before max range: a lower knob aims at an earlier world.
+        _hold_w(True)
+        aim.update(x=0, dir=1, row=0, seen=None)
+        return "scope: going to best world", False
+    _hold_w(False)
+    name = find_rarity(hsv, rarities)
+    if name:
+        if aim["seen"] == name:
+            aim["seen"] = None
+            hid_lclick()
+            return f"shoot:{name}", True
+        aim["seen"] = name
+        return f"locking on:{name}", False
+    aim["seen"] = None
+    # shortcut: fixed sweep size, tune if the scope pans too far or too little
+    step = 10 * aim["dir"]
+    hid_move(step, 0)
+    aim["x"] += step
+    if abs(aim["x"]) >= 400 and aim["x"] * aim["dir"] > 0:
+        aim["dir"] *= -1
+        down = 1 if aim["row"] < 3 else -1
+        hid_move(0, 20 * down)
+        aim["row"] = aim["row"] + 1 if aim["row"] < 5 else 0
+    return "scope: scan for target", False
+
 def farm_worker():
     last_click_t = 0.0
     need_equip = False
@@ -489,17 +531,12 @@ def farm_worker():
             if click_at((w//2, h//2), "continue"): need_equip = True
             time.sleep(0.15); continue
         if cfg["sub_shoot"] and scope_active(hsv):
-            _hold_w(False)
-            name = find_rarity(hsv, cfg["rarities"])
-            if name and now - last_click_t > 0.35:
-                hid_lclick()
-                last_click_t = now
-                with state_lock:
-                    state["clicks"] += 1
-                    state["farm_phase"] = f"shoot:{name}"
-                time.sleep(0.3); continue
-            with state_lock: state["farm_phase"] = "scope-scan"
-            time.sleep(0.05); continue
+            phase, fired = scope_step(hsv, cfg["rarities"])
+            with state_lock:
+                state["farm_phase"] = phase
+                state["clicks"] += fired
+            if fired: last_click_t = now
+            time.sleep(1.0 if fired else 0.03); continue
         if need_equip and cfg["sub_equip"]:
             p = find_equip_best(hsv)
             if p:
