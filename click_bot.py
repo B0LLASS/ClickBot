@@ -748,32 +748,50 @@ def glide_step(height):
     hunt["glide"] = None
     return False
 
+reader = {"blind": False, "saved": False}   # blind: a whole trip went by with no name read
+
+def save_unread(hsv):
+    """Keep one picture of a banner that could not be read, to fix the reader with."""
+    if reader["saved"]: return
+    reader["saved"] = True
+    os.makedirs(os.path.join(HERE, "debug"), exist_ok=True)
+    cv2.imwrite(os.path.join(HERE, "debug", "world_unread.png"), cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR))
+
 def travel_step(hsv, knob, worlds, now):
     """Ride W and S to the wanted world. Returns a phase, or None once there."""
     name = read_world(hsv)
-    if name: hunt["world"] = name
-    here = hunt["world"]
-    at_top = knob is not None and knob <= 0.36
+    if name:
+        hunt["world"] = name
+        reader["blind"] = False
+    here, order = hunt["world"], list(WORLD_SHAPES)
     if hunt["travel"] == "up":
-        if not at_top:
+        if knob is None or knob > 0.36:
             _hold_key("w"); hunt["since"] = now
             return "scope: going to best world"
         _hold_key(None)
-        if not worlds or here in worlds:
+        # A banner is easy to miss on the way up. Only turn back when the last name
+        # read is past every ticked world, or no name was read at all.
+        past = here is None or all(order.index(w) < order.index(here) for w in worlds)
+        if not worlds or here in worlds or reader["blind"] or not past:
             # shortcut: the last worlds have no range wall, add new ones here
-            hunt.update(travel="there" if here in ("Alien Planet", "Subzero") else "top", knob=knob)
+            hunt.update(travel="there" if here in ("Alien Planet", "Subzero") else "top", knob=knob, since=now)
             return None
-        if now - hunt["since"] < 0.4: return "scope: reading world name"
+        if now - hunt["since"] < 0.8: return "scope: reading world name"
+        if here is None: save_unread(hsv)
         hunt["travel"] = "down"
     if here in worlds:
         _hold_key(None)
-        hunt.update(travel="there", knob=knob or 0.0)
+        hunt.update(travel="there", knob=knob or 0.0, since=now)
         return None
-    if knob is not None and knob > 0.64:
+    if hunt["travel"] == "lost" or (knob is not None and knob > 0.64):
         _hold_key(None)
-        if now - hunt["since"] > 6: hunt.update(new_hunt(), last=now, since=now)
-        return "scope: ticked world not found"
-    _hold_key("s"); hunt["since"] = now
+        if here is None:                         # names cannot be read here: use the best world
+            reader["blind"] = True
+            hunt.update(travel="up", since=now)
+            return "scope: can't read names, using best world"
+        hunt["travel"] = "lost"                  # stay put, do not ride up and down forever
+        return "ticked world not found, tick another"
+    _hold_key("s")
     return "scope: looking for ticked world"
 
 def in_world(hsv):
@@ -788,7 +806,9 @@ def in_world(hsv):
 def scope_step(hsv, rarities, now, worlds=()):
     """One look through the scope. Returns (phase, fired)."""
     knob = scope_range(hsv)
-    moved_away = hunt["travel"] in ("top", "there") and knob is not None and abs(knob - hunt["knob"]) > 0.03
+    arrived = hunt["travel"] in ("top", "there")
+    if arrived and knob is not None and now - hunt["since"] < 0.5: hunt["knob"] = knob   # still settling
+    moved_away = arrived and knob is not None and abs(knob - hunt["knob"]) > 0.05
     if now - hunt["last"] > 1.5 or moved_away: hunt.update(new_hunt())
     hunt["last"] = now
     if hunt["travel"] not in ("top", "there"):
