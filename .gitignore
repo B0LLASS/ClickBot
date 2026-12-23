@@ -1,0 +1,9 @@
+config.json
+debug/
+refs/
+test_vision.py
+build/
+dist/
+__pycache__/
+*.spec
+.remember/
