@@ -1722,11 +1722,12 @@ def money(n):
         if n >= unit: return f"${n/unit:.3g}{name}"
     return f"${n:.0f}"
 
-hatch = {"at": 0.0, "world": None, "rarity": None, "floor": None, "luck": 0, "last": 0, "got": None, "names": [], "lines": None}
+hatch = {"at": 0.0, "world": None, "rarity": None, "floor": None, "luck": 0, "last": 0, "names": [], "by_bot": True,
+         "lines": [("head", "Hatch estimate"), ("dim", "Shows after the next hit")]}
 
 def hatch_start(now):
     hatch.update(at=now, world=last_shot["world"], rarity=last_shot["rarity"], floor=last_shot["floor"],
-                 luck=0, last=0, got=None, names=[], lines=[("head", "Hit! Rolling the dice")])
+                 luck=0, last=0, names=[], by_bot=True, lines=[("head", "Hit! Rolling the dice")])
 
 def top_two(odds, plain=None):
     best = sorted(odds.items(), key=lambda o: -o[1])[:2]
@@ -1755,7 +1756,7 @@ def hatch_done():
     want, names, hatch["world"] = hatch["world"], hatch["names"], None
     if not want: return
     if not names:
-        learn_shot(want, hatch["floor"], True)
+        if hatch["by_bot"]: learn_shot(want, hatch["floor"], True)
         return
     animal = collections.Counter(n[3] for n in names).most_common(1)[0][0]
     _, size, kind, _, world = max((n for n in names if n[3] == animal), key=lambda n: n[0])
@@ -1764,21 +1765,40 @@ def hatch_done():
         worth = WORLD_MONEY[world] * SLOTS[slot] * (SIZES[size] + MUTATIONS[kind])
         full = " ".join(x.capitalize() for x in (kind, "" if size == "NORMAL" else size) if x)
         full = f"{full} {spoken[animal]}".strip()
-        hatch["lines"] = (hatch["lines"] or [])[:1] + [("good", f"Got {full}"), ("text", f"{money(worth)}/s")]
+        hatch["lines"] = hatch["lines"][:1] + [("good", f"Got {full}"), ("text", f"{money(worth)}/s")]
         if hatch["luck"] > 1: aim.data["hatches"] = (aim.data["hatches"] + [[hatch["luck"], size, kind]])[-300:]
     floor = hatch["floor"]
     if world != want and floor and not is_exact(want):
         # The name says it was another world: never shoot on that floor again while hunting here.
         look = [(floor[0] - 3) % 180, (floor[1] + 3) % 180, max(0, floor[2] - 12), min(255, floor[3] + 12)]
         aim.data["wrong"][want] = (aim.data["wrong"].get(want, []) + [look])[-6:]
-    learn_shot(world, floor, True)
+    if hatch["by_bot"]: learn_shot(world, floor, True)
+
+by_hand = {"rarity": None, "at": 0.0}            # what the player last had under the crosshair
+
+def hand_look(hsv, now):
+    """Auto Farm is off: watch the player's own shots. Returns the panel lines."""
+    if scope_active(hsv):
+        hunt["world"] = read_world(hsv) or hunt["world"]
+        hunt["want"] = cfg["worlds"][0] if len(cfg["worlds"]) == 1 else hunt["world"]
+        seen = find_rarity(hsv, RARITY_SHAPES)
+        if seen: by_hand.update(rarity=seen, at=now, world=floor_world(hsv, hsv.shape[1]/2, find_feet(hsv) or 0.5) or hunt["world"])
+        return [("text", aim_report(hsv))] + hatch["lines"]
+    if hatching(hsv) or find_continue_prompt(hsv):
+        if not hatch["world"] and now - hatch["at"] > 3 and read_luck(hsv):
+            fresh = now - by_hand["at"] < 8
+            hatch_start(now)
+            hatch.update(world=fresh and by_hand["world"] or "unknown", rarity=by_hand["rarity"] if fresh else None, floor=None, by_bot=False)
+        if hatch["world"]: hatch_step(hsv, now)
+    elif hatch["world"] and now - hatch["at"] > 1: hatch_done()
+    return hatch["lines"]
 
 def farm_worker():
     last_click_t = 0.0
     need_equip, paw_t, paw_tries = False, 0.0, 0
     walk_t, caught_t, shot_t, sell_t, sell_at = 0.0, 0.0, 0.0, 0.0, None
     walk_kind = "start"                          # where the next walk starts from
-    last_idle, prompt_t = None, 0.0
+    prompt_t = 0.0
     while not stop_flag.is_set():
         with state_lock:
             on, teach, state["teach"] = state["farm_on"], state["teach"], None
@@ -1804,24 +1824,20 @@ def farm_worker():
             with state_lock:
                 state["farm_phase"] = "idle"
                 state["focused"] = False
-            if cfg["show_boxes"] and roblox_focused():       # aiming by hand: still say what it thinks
+            shot = None
+            if cfg["show_boxes"] and roblox_focused():
                 shot, ox, oy = grab_frame()
                 if shot is not None:
-                    hsv = cv2.cvtColor(shot, cv2.COLOR_BGR2HSV)
-                    last_idle = None
-                    if scope_active(hsv):
-                        hunt["world"] = read_world(hsv) or hunt["world"]
-                        hunt["want"] = cfg["worlds"][0] if len(cfg["worlds"]) == 1 else hunt["world"]
-                        h, w = hsv.shape[:2]
-                        last_idle = ((ox, oy, w, h), [("head", "Aiming by hand"), ("text", aim_report(hsv))])
-                if last_idle:
-                    with state_lock: state["panel"] = (time.time(), *last_idle)
-            time.sleep(0.25); continue
+                    lines = hand_look(cv2.cvtColor(shot, cv2.COLOR_BGR2HSV), time.time())
+                    with state_lock: state["panel"] = (time.time(), (ox, oy, shot.shape[1], shot.shape[0]), lines)
+            elif state["panel"][2]:
+                with state_lock: state["panel"] = (0.0, (0, 0, 0, 0), None)      # never over other programs
+            time.sleep(0.1 if hatch["world"] else 0.25); continue
         focused = focus_roblox_window()
         with state_lock: state["focused"] = focused
         if not focused and not cfg.get("ignore_focus"):
             _hold_w(False); walk_t = 0.0
-            with state_lock: state["farm_phase"] = "waiting: Roblox not open"
+            with state_lock: state.update(farm_phase="waiting: Roblox not open", panel=(0.0, (0, 0, 0, 0), None))
             time.sleep(0.4); continue
         shot, ox, oy = grab_frame()
         if shot is None: time.sleep(0.008); continue
@@ -1855,7 +1871,7 @@ def farm_worker():
         if hatch["world"]:
             if prompt or hatching(hsv): hatch_step(hsv, now)
             elif now - hatch["at"] > 3: hatch_done()     # continued by hand
-        if cfg["show_boxes"] and hatch["lines"] and now - hatch["at"] < 20:
+        if cfg["show_boxes"]:
             with state_lock: state["panel"] = (now, (ox, oy, w, h), hatch["lines"])
         walk_from, walk_t = walk_t, 0.0
         if cfg["sub_sell"] and now - caught_t < 30:      # only offered right after a catch
@@ -1883,7 +1899,7 @@ def farm_worker():
             with state_lock:
                 state["farm_phase"] = phase
                 state["clicks"] += fired
-                if cfg["show_boxes"]: state["panel"] = (now, (ox, oy, w, h), panel_lines(now))
+                if cfg["show_boxes"]: state["panel"] = (now, (ox, oy, w, h), panel_lines(now) + hatch["lines"])
             if fired: last_click_t = caught_t = shot_t = now
             time.sleep(0.6 if fired else 0.005); continue
         if hatching(hsv) or now - shot_t < 4:        # the bars take a moment to slide in after a shot
@@ -1977,7 +1993,7 @@ class Panel(tk.Toplevel):
 
     def draw(self):
         with state_lock: at, place, lines = state["panel"]
-        if not cfg["show_boxes"] or not self.hidden or time.time() - at > 1.0: lines = None
+        if not cfg["show_boxes"] or not self.hidden or time.time() - at > 8.0: lines = None
         if lines != self.lines:                  # nothing is drawn while nothing changes
             if lines and self.lines and len(lines) != len(self.lines): self.spot = None
             for row, line in zip(self.rows, (lines or []) + [None] * len(self.rows)):
