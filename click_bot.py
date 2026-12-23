@@ -5,6 +5,10 @@ import json
 import time
 import threading
 import random
+import re
+import collections
+import difflib
+import glob
 import ctypes
 from ctypes import wintypes
 
@@ -89,8 +93,9 @@ def human_move(target, duration=None):
         hid_move(int(bx) - cx, int(by) - cy)
         cx, cy = int(bx), int(by)
         time.sleep(duration / steps)
-    tx, ty = cursor()
-    hid_move(target[0] - tx, target[1] - ty)
+    # Pointer speed and acceleration differ per PC, so the steps above can stop short.
+    user32.SetCursorPos(int(target[0]), int(target[1]))
+    hid_move(1, 0); hid_move(-1, 0)              # Roblox only notices real movement
 
 # ---------- Roblox focus ----------
 def is_roblox(hwnd):
@@ -398,14 +403,14 @@ def find_continue_prompt(hsv):
     white = (text[..., 1] < 40) & (text[..., 2] > 220)
     return bool((bar[..., 2] < 60).mean() > 0.7 and white.mean() > 0.01)
 
-def find_orange_strip(hsv):
+def find_orange_strip(hsv, high=False):
     # Up close the ledge is several times bigger, so look again at smaller sizes.
     for width, least in ((960, 0.083), (480, 0.4), (240, 0.4)):
-        hit = strip_at(hsv, width, least)
-        if hit and (width == 960 or hit[1] > hsv.shape[0] * 0.48): return hit
+        hit = strip_at(hsv, width, least, 0.12 if high else 0.35)
+        if hit and (width == 960 or hit[1] > hsv.shape[0] * (0.3 if high else 0.48)): return hit
     return None
 
-def strip_at(hsv, sw, least):
+def strip_at(hsv, sw, least, top):
     """Centre of the orange ledge: orange floor, white glow, then green grass."""
     h, w = hsv.shape[:2]
     sh = sw * 9 // 16
@@ -421,7 +426,7 @@ def strip_at(hsv, sw, least):
     under = np.zeros_like(edge)
     for d in range(2, 24, 2): under[:-d] |= grass[d:]
     edge &= under
-    edge[:int(sh*0.35)] = False                 # sky, signs and trees
+    edge[:int(sh*top)] = False                  # sky, signs and trees
     edge[:, :int(sw*0.073)] = False                         # shop and index buttons
     m = cv2.dilate(edge.astype(np.uint8), np.ones((15, 141), np.uint8))
     n, labels = cv2.connectedComponents(m)       # joins pieces split by players
@@ -633,6 +638,7 @@ def teach_floor(hsv, worlds, good=True):
     wrong = aim.data["wrong"].setdefault(world, [])
     if good:
         aim.data["floors"][world] = look
+        if world in aim.data["auto"]: aim.data["auto"].remove(world)      # told by the player: keep it
         # the newest answer counts: forget an older "wrong" for this same floor
         wrong[:] = [w for w in wrong if matches_look(patch[:, 0], patch[:, 1], w).mean() < 0.5]
     else: wrong[:] = (wrong + [look])[-6:]
@@ -765,7 +771,7 @@ state = {
     "farm_phase": "idle",
     "teach":      None,
     "update":     False,
-    "boxes":      (0.0, (0, 0, 0, 0), []),
+    "panel":      (0.0, (0, 0, 0, 0), None),
     "clicks":     0,
     "detected":   False,
     "error":      "",
@@ -832,20 +838,26 @@ def _key_str_from_pynput(k):
 def _mouse_str(button):
     return f"mouse_{button.name}"
 
-def on_key(k):
-    s = _key_str_from_pynput(k)
-    with _listener_lock:
-        if _hotkey_mode["rebinding"]: return
-        cb = _hotkey_mode["keys"].get(s)
-    if cb: cb()
+def key_code(name):
+    """Windows key number for a saved key name, or 0."""
+    buttons = {"mouse_left": 1, "mouse_right": 2, "mouse_middle": 4, "mouse_x1": 5, "mouse_x2": 6}
+    if name in buttons: return buttons[name]
+    if name in kb.Key.__members__: return kb.Key[name].value.vk or 0
+    if re.fullmatch(r"vk\d+", name): return int(name[2:])
+    code = user32.VkKeyScanW(ctypes.c_wchar(name)) if len(name) == 1 else -1
+    return code & 0xFF if code != -1 else 0
 
-def on_click(x, y, button, pressed):
-    if not pressed: return
-    s = _mouse_str(button)
-    with _listener_lock:
-        if _hotkey_mode["rebinding"]: return
-        cb = _hotkey_mode["keys"].get(s)
-    if cb: cb()
+def hotkey_worker():
+    """Asks for the few chosen keys. A hook would put every mouse move on the PC through this program."""
+    down = {}
+    while not stop_flag.is_set():
+        with _listener_lock:
+            keys = {} if _hotkey_mode["rebinding"] else dict(_hotkey_mode["keys"])
+        for name, action in keys.items():
+            now = bool(user32.GetAsyncKeyState(key_code(name)) & 0x8000)
+            if now and not down.get(name, True): action()
+            down[name] = now
+        time.sleep(0.015)
 
 def rebuild_hotkeys():
     with _listener_lock:
@@ -912,7 +924,8 @@ def _hold_key(key):
 def _hold_w(on): _hold_key("w" if on else None)
 
 nav = {"seen": 0.0, "off": 0.0, "turns": 0, "near": False,
-       "kind": None, "turned": 0.0, "found": None, "sure": 0, "tried": None}
+       "kind": None, "turned": 0.0, "found": None, "sure": 0, "tried": None,
+       "high": False, "zoomed": False}
 
 class Routes:
     """Remembers how far to turn to face the ledge, for each place a walk starts from.
@@ -932,7 +945,9 @@ class Routes:
         self.save()
 
     def failed(self, kind, turned):
-        """The walk did not get there: drop the learned way, or avoid what looked like the ledge."""
+        """The walk did not get there: drop the learned way, or avoid what looked like the ledge.
+        The next walk looks from the other camera height."""
+        self.data["high"] = not self.data.get("high", True)
         if not self.data.pop(kind, None) and turned is not None:
             self.data["not " + kind] = (self.data.get("not " + kind, []) + [round(turned, 2)])[-3:]
         self.save()
@@ -953,6 +968,43 @@ def turn(seconds):
     turn_camera(seconds, abs(seconds))
     nav["turned"] += seconds
 
+def camera_speed(folder=os.path.expandvars(r"%LOCALAPPDATA%\Roblox")):
+    """Degrees the camera tilts per mouse step, from this player's own Roblox settings."""
+    try:
+        path = max((f for f in glob.glob(os.path.join(folder, "GlobalBasicSettings_*.xml")) if "Studio" not in f),
+                   key=os.path.getmtime)
+        with open(path, encoding="utf-8", errors="ignore") as f: text = f.read()
+        third = re.search(r'name="MouseSensitivityThirdPerson">\s*<X>[^<]*</X>\s*<Y>([\d.]+)', text)
+        speed = float((third or re.search(r'name="MouseSensitivity">([\d.]+)', text)).group(1))
+        flip = -1 if re.search(r'name="CameraYInverted">true', text) else 1
+    except (ValueError, AttributeError, OSError): speed, flip = 1.0, 1
+    return 0.385 * min(10.0, max(0.05, speed)) * flip
+
+def set_view(high):
+    """Tilt the camera to a known angle: from above, or almost level. Zooms out a little once."""
+    nav["high"] = high
+    hwnd = find_roblox_hwnd()
+    if not hwnd or not roblox_focused(): return
+    rect, mid = wintypes.RECT(), wintypes.POINT()
+    user32.GetClientRect(hwnd, ctypes.byref(rect))
+    mid.x, mid.y = rect.right // 2, rect.bottom // 2
+    user32.ClientToScreen(hwnd, ctypes.byref(mid))
+    human_move((mid.x, mid.y))
+    if not nav["zoomed"]:
+        nav["zoomed"] = True
+        for clicks, way in ((50, 1), (18, -1)):          # all the way in first, so the end is always the same
+            for _ in range(clicks): mouse.scroll(0, way); time.sleep(0.02)
+    speed = camera_speed()
+    def tilt(degrees):
+        steps = 20
+        for _ in range(steps): hid_move(0, round(degrees / speed / steps)); time.sleep(0.01)
+    hid_rdown()
+    try:
+        time.sleep(0.05)
+        tilt(170)                                # Roblox stops at 80 degrees down
+        tilt(-(80 - (42 if high else 15)))
+    finally: hid_rup()
+
 def reset_character():
     """Roblox's own shortcut: menu, Reset Character, confirm."""
     _hold_w(False)
@@ -964,6 +1016,7 @@ def start_walk(kind):
     """A new walk to the ledge: face where it was the last times, without moving."""
     _hold_w(False)
     nav.update(seen=0.0, turns=0, near=False, kind=kind, turned=0.0, found=None, sure=0, tried=None)
+    set_view(routes.data.get("high", True))
     turn(routes.get(kind) or 0.0)
 
 def walk_arrived(now):
@@ -975,7 +1028,8 @@ def walk_arrived(now):
 def walk_step(hsv, now):
     """Walk onto the orange ledge, which opens the scope. Returns the phase."""
     h, w = hsv.shape[:2]
-    strip = find_orange_strip(hsv)
+    high = nav["high"]
+    strip = find_orange_strip(hsv, high)
     known = routes.get(nav["kind"])
     if strip and nav["kind"] and nav["turns"] < 30 and nav["found"] is None:
         # Pen signs look like the ledge too. Skip what is not where the ledge was the last times,
@@ -986,8 +1040,8 @@ def walk_step(hsv, now):
         if wrong: strip = None
     if strip:
         off = strip[0] / w - 0.5
-        under = strip[1] > h * 0.82              # at the feet, turning does not help any more
-        nav.update(seen=now, off=off, turns=0, near=strip[1] > h * 0.6, sure=nav["sure"] + 1)
+        under = strip[1] > h * (0.47 if high else 0.82)    # at the feet, turning does not help any more
+        nav.update(seen=now, off=off, turns=0, near=strip[1] > h * (0.42 if high else 0.6), sure=nav["sure"] + 1)
         if abs(off) > 0.06 and not under: turn(float(np.sign(off)) * min(0.25, abs(off) * 0.6))
         go = nav["sure"] >= 3 and (under or abs(off) < 0.15)       # face it first, then walk
         if go and nav["found"] is None: nav["found"] = nav["tried"] = nav["turned"]
@@ -1010,7 +1064,8 @@ look_depths = (0.25, 0.55, 0.05)               # how deep into the world, from t
 class AimMemory:
     """What was learned about aiming: mouse sensitivity, and where animals were met."""
     def __init__(self, path):
-        self.path, self.data = path, {"gain": None, "met": [], "floors": {}, "wrong": {}}
+        self.path, self.data = path, {"gain": None, "met": [], "floors": {}, "wrong": {},
+                                     "shots": {}, "auto": [], "hatches": []}
         try:
             with open(path, encoding="utf-8") as f: self.data.update(json.load(f))
         except Exception: pass
@@ -1045,7 +1100,7 @@ def new_hunt():
             "glide": None, "sign": None, "floor": None, "feet": None, "tries": 0,
             "hold": 0.0, "want": None, "came": 0.0,
             "side": None, "from": None, "sent": [0.0, 0.0], "shown": 0, "pic": 0.0,
-            "checked": [], "blind": 0, "fresh": True, "stale": 0, "empty": 0, "boxes": [], "read": None}
+            "checked": [], "blind": 0, "fresh": True, "stale": 0, "empty": 0}
 
 hunt = new_hunt()
 
@@ -1056,14 +1111,11 @@ def on_animal(hsv):
 
 def mark_checked(now, keep, h):
     """The animal under the crosshair was looked at: leave it alone for a while."""
-    text = "checked: " + (hunt["read"] or "no label")
     x, y = hunt["pos"]
     near = 0.06 * h
     hunt["checked"] = [c for c in hunt["checked"] if now < c["until"]
                        and not (abs(c["x"] - x) < near and abs(c["y"] - y) < near)][-20:]
-    hunt["checked"].append({"x": x, "y": y, "at": now, "until": now + keep, "text": text})
-    for box in hunt["boxes"]:
-        if abs(box["x"] - x) < near and abs(box["y"] - y) < near: box.update(kind="checked", text=text, x=x, y=y)
+    hunt["checked"].append({"x": x, "y": y, "at": now, "until": now + keep})
 
 def not_checked(animals, now, h):
     """Drop the animals that were looked at already.
@@ -1321,19 +1373,56 @@ def save_skip(hsv, name, why):
     cv2.imwrite(os.path.join(folder, f"skipped_{skips['n'] % 6}.png"), img)
     skips["n"] += 1
 
-def boxes_on_screen(hsv, now, rarities):
-    """Boxes to draw over the game: (kind, text, left, top, right, bottom)."""
-    h, w = hsv.shape[:2]
-    items = [("info", aim_report(hsv), w/2, h*0.90, w/2, h*0.90)]
-    for box in hunt["boxes"]:
-        x, y = w/2 + box["x"] - hunt["pos"][0], h/2 + box["y"] - hunt["pos"][1]
-        if now - box["at"] < 2.0 and np.hypot(x - w/2, y - h/2) < 0.46 * h:
-            items.append((box["kind"], box["text"], x - box["w"]/2, y - box["h"]/2, x + box["w"]/2, y + box["h"]/2))
-    if hunt["read"]:
-        picked = hunt["read"].rsplit(" ", 1)[0] in rarities
-        r = 0.06 * h
-        items.append(("hit" if picked else "read", hunt["read"], w/2 - r, h/2 - r, w/2 + r, h/2 + r))
-    return items
+last_shot = {"at": 0.0, "world": None, "rarity": None, "floor": None}     # waiting to hear if it hit
+panel_read = {"at": 0.0, "line": None}
+
+def note_read(hsv, now, seen, rarities):
+    """What the last label said, for the panel."""
+    if seen in rarities:
+        why = why_not(hsv)
+        line = ("good", f"{seen}, {picked_chance(rarities)}% sure") if why is None else ("bad", f"{seen}: {why}")
+    else: line = ("text", f"{seen}, not picked")
+    panel_read.update(at=now, line=line)
+
+def panel_lines(now):
+    """Text for the panel over the game: (kind, text) lines."""
+    tries = [hit for shots in aim.data["shots"].values() for *_, hit in shots]
+    lines = [("head", f"Hunting in {hunt['want']}" if hunt["want"] else "Reading the world")]
+    lines.append(panel_read["line"] if now - panel_read["at"] < 1.5 else ("dim", "Looking for animals"))
+    if tries: lines.append(("dim", f"{sum(tries)} of last {len(tries)} shots hit"))
+    return lines
+
+def shot_floor(hsv):
+    """Colour limits of the floor beside the animal being shot: hue low, high, saturation low, high."""
+    feet = find_feet(hsv)
+    sides = floor_beside(hsv, hsv.shape[1] / 2, feet) if feet else []
+    if not sides: return None
+    floor = np.concatenate(sides).astype(int)
+    centre = np.argmax(np.bincount(floor[:, 0], minlength=180))
+    a, b = np.percentile((floor[:, 0] - centre + 90) % 180 - 90, (15, 85))
+    pale, strong = np.percentile(floor[:, 1], (15, 85))
+    if b - a > 16 or strong - pale > 80: return None              # half animal, half floor
+    return [int(centre + a), int(centre + b), int(pale), int(strong)]
+
+def learn_shot(world, floor, hit):
+    """The game shows dice after a hit and nothing after a miss, so every shot teaches the floor."""
+    shots = aim.data["shots"].setdefault(world, [])
+    shots.append([floor, bool(hit)])
+    del shots[:-30]
+    auto = aim.data["auto"]
+    if world in aim.data["floors"]:
+        if world in auto and [ok for _, ok in shots[-4:]] == [False] * 4:      # learned it wrong, start over
+            del aim.data["floors"][world]; auto.remove(world); shots.clear()
+    elif world not in exact_looks:
+        good = [f for f, ok in shots if ok and f]
+        if len(good) >= 3:
+            first = good[0][0]
+            near = [((f[0] - first + 90) % 180 - 90, (f[0] - first + 90) % 180 - 90 + f[1] - f[0], f[2], f[3]) for f in good]
+            low, high, pale, strong = min(n[0] for n in near), max(n[1] for n in near), min(n[2] for n in near), max(n[3] for n in near)
+            if high - low <= 24 and strong - pale <= 100:
+                aim.data["floors"][world] = [int(first + low - 3) % 180, int(first + high + 3) % 180, max(0, pale - 12), min(255, strong + 12)]
+                auto.append(world)
+    aim.save()
 
 def scope_step(hsv, rarities, now, worlds=()):
     """One look through the scope. Returns (phase, fired)."""
@@ -1365,7 +1454,7 @@ def scope_step(hsv, rarities, now, worlds=()):
     if hunt["glide"] is None: hunt["from"] = None
     ready = now >= hunt["skip"] and hunt["mode"] not in ("probe", "measure")
     seen = find_rarity(hsv, RARITY_SHAPES) if ready else None
-    hunt["read"] = f"{seen} {picked_chance(rarities)}%" if seen else None
+    if seen: note_read(hsv, now, seen, rarities)
     if seen in rarities:
         if not hunt["hold"] or hunt["glide"]:    # stop here, even in the middle of a glide
             hunt.update(hold=hunt["hold"] or now, glide=None, wait=now + 0.03, seen=None, mode="visit", feet=0.0, tries=0)
@@ -1379,6 +1468,7 @@ def scope_step(hsv, rarities, now, worlds=()):
                 if hunt["sign"] is not None and hunt["side"] is not None: aim.met(-hunt["side"], 0.5 - hunt["sign"])
                 if hunt["shots"] >= 3:           # shots are not landing, try another animal
                     hunt.update(shots=0, skip=now + 1.0, mode="look", targets=[], feet=None)
+                last_shot.update(at=now, world=hunt["want"], rarity=seen, floor=shot_floor(hsv))
                 hid_lclick()
                 save_shot_picture(hsv, f"{time.strftime('%H:%M:%S')} {seen} want {hunt['want']} feet {find_feet(hsv)} sign {hunt['sign']}")
                 return f"shoot:{seen}", True
@@ -1450,18 +1540,10 @@ def scope_step(hsv, rarities, now, worlds=()):
     elif mode == "spot":
         x, y = hunt["pos"]
         good = []
-        hunt["boxes"] = []
         for a, b, feet, wide, tall in moving_animals(hunt["still"], view, scale):
             if feet_ok(hsv, hsv.shape[1]/2 + a, 0.5 + feet/h):
                 good.append((x + a, y + b, (feet - b) / h))
-            hunt["boxes"].append({"x": x + a, "y": y + b, "w": wide, "h": tall, "at": now, "text": "not checked", "kind": "new"})
-            if not good or good[-1][:2] != (x + a, y + b):
-                here = floor_world(hsv, hsv.shape[1]/2 + a, 0.5 + feet/h)
-                hunt["boxes"][-1].update(kind="far", text=here if here and here != hunt["want"] else "too far")
         fresh = not_checked(good, now, h)
-        for box in hunt["boxes"]:
-            for c in hunt["checked"]:
-                if (c["x"], c["y"]) == (box["x"], box["y"]): box.update(kind="checked", text=c["text"])
         hunt["stale"] = hunt["stale"] + 1 if good and not fresh else 0
         if hunt["stale"] >= 2:                   # all of them checked, twice in a row: do not trust that
             fresh = good
@@ -1492,12 +1574,211 @@ def scope_step(hsv, rarities, now, worlds=()):
             scope_move(x - hunt["pos"][0], y - hunt["pos"][1])
     return label, False
 
+# ---------- reading the hatch ----------
+GLYPHS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789x$"           # the game font
+GLYPH_WIDTH = [0.99, 0.8, 0.83, 0.86, 0.78, 0.77, 0.87, 0.84, 0.24, 0.66, 0.74, 0.7, 1.08, 0.88, 0.97, 0.77, 1.06, 0.78, 0.71, 0.95, 0.87, 1.01, 1.3, 0.93, 0.88, 0.81, 0.74, 0.48, 0.76, 0.74, 0.73, 0.66, 0.68, 0.72, 0.7, 0.69, 0.98, 0.5]
+GLYPH_BITS = "AYADwAPAA8AH4AfgB+AP8A/wD/Af+B54Hng+fD/8P/x//n/+f/74H/AP8A/wD2AGf/D/+P/8//z//v/++D74Pvg++P75/vn++f74/vgf+B/4H/gf/////v/+//z/+H/wAfAH/A/+H/8//3//fg58APgA+AD4APgA+AD4APgA+AB8AH4Of/8//x//D/4H/AHwf4D/4P/w//j//P/+8H7wPvAf8B/wH/AP8A/wH/Af8B/wPvB+//7//P/4//D/4H+Af/7////////////++AD4APgA//D/+P/4//j/+P/w+AD4APgA//7//////////3/+f/7////////////++AD4APgA//D/+P/4//j/+P/w+AD4APgA+AD4APgA+AD4AHAAA/AH/B/+H/4//n/+fgx8APgA+ADw//D/8P/4//gf+A98D34PP/8//x//D/4H/APwcA7wD/gf+B/4H/gf+B/4H/gf+B////////////gf+B/4H/gf+B/4H/gf+B/wD3AOP/z//////////////////////////////////////////////////////////z/8AB4APwA/AD8APwA/AD8APwA/AD8APwA/AD8APwA/AD8wP3h///7//v/8f/g/8A/AcAz4Hvg/+D/4fvj++fz7+Pvw/+D/wP+A/4D/wP/g+/D7+Pn8+P74fvg/+D/4HnAMeAD4APgA+AD4APgA+AD4APgA+AD4APgA+AD4APgA+AD4APgA+AD//v///////3//YAbwD/AP+B/4H/w//D/8f/5//v//////9+/37/PP88/zj/GP8A/wD/AP8A/gD2AGcA7wD/gP/A/8D/4P/g//D/8P/4//z/fP8+/z//H/8f/w//D/8H/wP/A/8B/wH3AOA8AP8B/4P/w//H/+fD54Hvgf8A/wD/AP8A/wD/AP+A94Hnw+f/4//D/8H/gP8Afgf+D/+P/8//7//v/++D/4H/gf+B/4P/h///7//v/8//j/8PgA+AD4APgA+AD4AHAAB4AP4B/wP/A/+H/8fHx4PPA88BzwHvAe8B7wHvAc8Bz4PHh8f/4//z//H/8P7gfGf+D/8P/8//z//v/++D/4H/gf+B/4P//+//7//P/8//z//Ph++D74Pvg/+B/4H3AMB+Af+D/8f/5//H58/Bj8AH4Af8B/+D/8H/4H/wD/AD9wH/g//n///n/+P/wf+Afg//////////9//gPAA8ADwAPAA8ADwAPAA8ADwAPAA8ADwAPAA8ADwAPAA8ADwAGAcA7wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/gf+B/4H3w+f/4//j/8H/gP8AfgYAbwD/AP8A/wH3geeB54Hjw8PDw8PB54HngeeA/wD/AP8AfgB+AH4APAA8ADwAGAQALhh+GH48fjx+PPc85zznPOd+537n/8P/w//D58Pnw+fB54HngeeBw4HDgcOAgwYAZwDvgf+B/8P3w+Pnw//B/4D/AP8AfgB+AP8A/wH/g//D58fD78P/gf+B9wDmAGMA7wD/gf+B/8P3w+fn4+fB98H/gP+A/wB/AH4APAA8ADwAPAA8ADwAPAA8ADwAPAf/7//v///////n/+APwA+AH4A/AD8AfgB8APwB+AH4A/AD4Af/7//////////3/+B+AP8B/4P/x//n/+fD78P/gf+B/4H/gf+B/4H/gf+B/8P3w+f/5//j/8H/gP8APgAD4A/wH/B/8f/z//f///////f/8c/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wB+B8Af8D/4f/x//H/+/H74Pvg++D74PiB+APwD/Af4D/A/4H/Af/7//////////3/+B+Af+D/8P/5//n5+fD44PwH+A/4D/AP8A/4D/gA/+B/4H/w///9//n/+P/wf+AfgHh4fHz8fPx8+Hz4fPh9+H34ffB98H/w///////////9//wAfAB8AHwAfAB8AHwAeH/4//j/+P/5//n/8fgB+AH/gf/h//P/+//5//xw/AD8AP3h///7//v/8f/w/8AfAAH4B/gf+D/4f/j/8P4B/AH4AfID/8P/8//7//v///D/8H/w/fn9//j/+P/wf+Afgf/7//////////3//AH4AfgD8APwB+AP4A/AH8AfgD8APwA+AH4AfgB+AH4AfAA8AB+AP8D/8P/x//n5+fD58Pn5+f/4//D/8f/5//vw/+D/4H/w//n9//n/+P/wf+AfgB+Af+D/8f/5//v5+/D/8P/w///9//3//P/8P/wA+AH4A/gH8P/x/+H/wf+B/wH4AMAx4Hvgf/D/+f/5/f/5//j/8H/gf+A/wD/Af+B/4P/x//n/+/n/+f/w/eB54HjAMA8ADwAPAA8Af+D/8f/58PPwAfgB/8D/8D/4A/wA/eB/+f3/+P/wP8APAA8ADwAPA"
+glyph_shapes = np.unpackbits(np.frombuffer(base64.b64decode(GLYPH_BITS), np.uint8)).reshape(-1, 384).astype(np.float32)
+glyph_shapes = (glyph_shapes - glyph_shapes.mean(1, keepdims=True)) / glyph_shapes.std(1, keepdims=True)
+
+def read_text(hsv, box, tall, allowed=GLYPHS):
+    """Letters with a black outline inside a box (left, top, right, bottom in parts of the view).
+
+    tall = smallest and biggest letter height in parts of the view. Returns [(letter, score, x, y, height)]."""
+    h, w = hsv.shape[:2]
+    view = hsv[int(h*box[1]):int(h*box[3]), int(w*box[0]):int(w*box[2]), 2]
+    k = 720 / h
+    view = cv2.resize(view, None, fx=k, fy=k, interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_LINEAR)
+    n, labels, stats, centers = cv2.connectedComponentsWithStats((view > 105).astype(np.uint8), connectivity=4)
+    parts = []
+    for i in range(1, n):
+        x, y, bw, bh, area = stats[i]
+        if not tall[0]*720 <= bh <= tall[1]*720 or not 0.15 < bw/bh < 1.7 or area < 0.22*bw*bh: continue
+        if x == 0 or y == 0 or x + bw == view.shape[1] or y + bh == view.shape[0]: continue
+        parts.append(i)
+    if not parts: return []
+    slope = 0.0
+    if len(parts) > 2:                           # the text wobbles, so level it first
+        c = centers[parts]
+        dx, dy = c[:, None, 0] - c[None, :, 0], c[:, None, 1] - c[None, :, 1]
+        far = dx > 0.04 * 720
+        if far.any(): slope = float(np.clip(np.median(dy[far] / dx[far]), -0.25, 0.25))
+    keep = [GLYPHS.index(a) for a in allowed]
+    out = []
+    for i in parts:
+        x, y, bw, bh, _ = stats[i]
+        m = (labels[y:y+bh, x:x+bw] == i).astype(np.uint8) * 255
+        if abs(slope) > 0.02:
+            pad = cv2.copyMakeBorder(m, 6, 6, 6, 6, cv2.BORDER_CONSTANT)
+            turn = cv2.getRotationMatrix2D((pad.shape[1]/2, pad.shape[0]/2), float(np.degrees(np.arctan(slope))), 1)
+            m = cv2.warpAffine(pad, turn, pad.shape[::-1])
+            ys, xs = np.nonzero(m > 127)
+            if len(ys) < 10: continue
+            m = m[ys.min():ys.max()+1, xs.min():xs.max()+1]
+        ratio = m.shape[1] / m.shape[0]
+        a = (cv2.resize(m, (16, 24), interpolation=cv2.INTER_AREA) > 127).astype(np.float32).ravel()
+        if a.std() == 0: continue
+        score = glyph_shapes[keep] @ ((a - a.mean()) / a.std()) / 384
+        score = score - 0.5 * np.abs(np.log(ratio / np.array(GLYPH_WIDTH)[keep]))
+        best = int(score.argmax())
+        if score[best] > 0.62: out.append((allowed[best], float(score[best]), x + bw/2, y + bh/2, bh))
+    return sorted(out, key=lambda p: p[2])
+
+def dice_product(n):
+    """True for a number that dice showing 2 to 6 can make."""
+    for f in (2, 3, 5):
+        while n % f == 0: n //= f
+    return n == 1
+
+def read_luck(hsv):
+    """The number after "Luck x" while the dice roll, or None."""
+    text = read_text(hsv, (0.22, 0.07, 0.80, 0.26), (0.03, 0.12), "0123456789x")
+    at = [i for i, p in enumerate(text) if p[0] == "x"]
+    for i in reversed(at):
+        digits, last = "", text[i]
+        for p in text[i+1:]:
+            if p[0] == "x" or p[2] - last[2] > 1.6 * p[4] or abs(p[3] - last[3]) > 0.7 * p[4] or not 0.7 < p[4] / max(1, last[4]) < (2.2 if last is text[i] else 1.4): break
+            digits += p[0]; last = p
+        if digits and digits[0] != "0" and len(digits) < 8 and dice_product(int(digits)): return int(digits)
+    return None
+
+SIZES = {"NORMAL": 1, "BIG": 2, "LARGE": 3, "HUGE": 5, "MASSIVE": 10, "GIGANTIC": 20, "COLOSSAL": 30}
+MUTATIONS = {"": 0, "SILVER": 1.5, "GOLD": 3, "RUBY": 5, "RAINBOW": 10}      # money: base x (size + mutation)
+SLOTS = (1, 1.5, 2.5, 4, 6, 10, 15, 25)          # what the 8 animals of a world earn, times the world's base
+WORLD_MONEY = {"Snow": 11e3, "Swamp": 69e3, "Ocean": .44e6, "Deep Sea": 2.8e6, "Dino": 18e6, "Circus": .12e9,
+               "Spooky": .74e9, "Volcano": 4.8e9, "Sakura": 30e9, "Robot City": .19e12, "Kingdom": 1.2e12,
+               "Myth": 8e12, "Alien Planet": 51e12}
+ANIMALS = {    # weakest first, with rarity
+    "Snow": "WALRUS Uncommon, SNOWMAN Rare, POLAR BEAR Rare, MAMMOTH Epic, SABERTOOTH Epic, WENDIGO Legendary, GLACIER BEAR Legendary, YETI Mythic",
+    "Swamp": "TROLL Rare, ANACONDA Rare, CROCODILE Epic, PLAGUE DOCTOR Epic, WITCH Legendary, SWAMP THING Legendary, BASILISK Mythic, BONE CENTIPEDE Mythic",
+    "Ocean": "DOLPHIN Rare, ORCA Epic, WHALE Epic, CORAL WHALE Legendary, SEA SERPENT Legendary, STAR JELLY Mythic, GHOST PIRATE Mythic, WORLD SERPENT Secret",
+    "Deep Sea": "PUFFERFISH Epic, ANGLERFISH Epic, SHARK Legendary, NARWHAL Legendary, SEA KING Mythic, VOID ANGLER Mythic, KRAKEN Secret, LEVIATHAN Secret",
+    "Dino": "RAPTOR Epic, TRICERATOPS Legendary, STEGOSAURUS Legendary, STEGO FORTRESS Mythic, BONE CHIEF Mythic, PTERODACTYL Secret, TREX Secret, BRACHIOSAURUS Ancient",
+    "Circus": "JACKINTHEBOX Legendary, CIRCUS SEAL Legendary, BOXER KANGAROO Mythic, JESTER MONKEY Mythic, STRONGMAN GORILLA Secret, CLOWN LION Secret, PUPPET MASTER Ancient, BALLOON HYDRA Ancient",
+    "Spooky": "SKELETON HORSE Legendary, WEREWOLF Mythic, SKELETON KING Mythic, HEADLESS HORSEMAN Secret, SPIDER QUEEN Secret, BONE DRAGON Ancient, VAMPIRE Divine, NIGHTMARE Divine",
+    "Volcano": "LAVA BULL Mythic, VOLCANO TURTLE Mythic, LAVA TITAN Secret, FIRE DEMON Secret, DEMON BULL Ancient, HELLHOUND Ancient, MAGMA DRAGON Divine, DEMON KING Divine",
+    "Sakura": "MOUNTAIN RAM Mythic, PAPER TIGER Secret, SAMURAI Secret, LUCKY CAT Ancient, HOARD DRAGON Ancient, KIRIN Divine, KITSUNE Divine, CLOUD DRAGON Ethereal",
+    "Robot City": "UFO COW Secret, DRILL MOLE Secret, SAW MANTIS Ancient, ROCKET RHINO Ancient, MECHA GORILLA Divine, MECHA REX Divine, CLOCKWORK OWL Ethereal, LASER SHARK Ethereal",
+    "Kingdom": "WAR BOAR Secret, FENRIR Ancient, UNICORN Ancient, WYVERN Divine, DRAGON Divine, CHICK EMPEROR Ethereal, DRAGON KNIGHT Ethereal, SHADOW DRAGON Cosmic",
+    "Myth": "CENTAUR Ancient, GRIFFIN Ancient, MINOTAUR Divine, CERBERUS Divine, HYDRA Ethereal, PEGASUS Ethereal, THREEHEADED DRAGON Cosmic, THUNDER DRAGON Cosmic",
+    "Alien Planet": "FLOAT BEAST Ancient, ALIEN HOUND Divine, HAMMER RAPTOR Divine, SIXARM APE Ethereal, NEBULA RAY Ethereal, ACID REX Cosmic, PLASMA DRAGON Cosmic, ANTENNA ELK Eternal",
+}
+animal_list = [(name.rsplit(" ", 1)[0].replace(" ", ""), world, i, name.rsplit(" ", 1)[1])
+               for world, names in ANIMALS.items() for i, name in enumerate(names.split(", "))]
+
+spoken = {name.rsplit(" ", 1)[0].replace(" ", ""): name.rsplit(" ", 1)[0].title() for names in ANIMALS.values() for name in names.split(", ")}
+
+def alike(a, b): return difflib.SequenceMatcher(None, a, b).ratio()
+
+def read_hatch(hsv):
+    """(size, mutation, animal, world) from the reveal screen. Each is None when not readable."""
+    letters = GLYPHS[:26]
+    word = "".join(p[0] for p in read_text(hsv, (0.2, 0.78, 0.8, 0.935), (0.03, 0.09), letters))
+    size = max(SIZES, key=lambda s: alike(word, s)) if word else "NORMAL"
+    if word and alike(word, size) < 0.7: size = None
+    name = "".join(p[0] for p in read_text(hsv, (0.05, 0.08, 0.95, 0.24), (0.035, 0.09), letters))
+    if len(name) < 3: return size, None, None, None
+    best = max(((alike(name, m + a), m, a, world) for a, world, *_ in animal_list for m in MUTATIONS))
+    if best[0] < 0.8: return size, None, None, None
+    return size, best[1], best[2], best[3]
+
+# Chance of at least this size, and of each mutation, without luck. Both grow with a power of the luck,
+# worked out from about 60 filmed hatches.
+size_odds = dict(zip(SIZES, (1, 1/4, 1/10, 1/35, 1/180, 1/950, 1/3140)))
+mutation_odds = dict(zip(MUTATIONS, (1, 1/10, 1/22, 1/30, 1/40)))
+
+filmed = [(int(luck), list(SIZES)[int(got[0])], list(MUTATIONS)[int(got[1])]) for luck, got in (x.split(":") for x in (
+    "72:21 96:40 128:00 144:14 240:10 288:10 300:30 432:00 576:00 576:31 600:10 600:22 600:21 864:20 "
+    "900:02 900:20 1440:30 1500:20 1800:00 1920:31 2160:00 2160:20 2304:53 2916:24 3600:20 4800:20 "
+    "5400:20 5400:24 5400:50 5760:20 5832:00 8640:42 9600:33 10368:00 10368:31 11520:20 13824:54 "
+    "17280:20 17280:30 18000:02 19200:31 20736:53 24000:50 25920:64 27648:42 28800:54 31104:54 46080:53 "
+    "57600:50 64800:60 69984:34 76800:30 81000:30 92160:43 93312:41 96000:30 96000:31 108000:30 "
+    "108000:33 108000:41 194400:63 216000:52 233280:64 233280:64 ").split())]      # luck:size,mutation of hatches seen in videos and guides
+
+def chances(odds, luck, power, spread, own, others):
+    """{name: chance}: hatches at about the same luck, the player's own counting most, and a bit of the plain odds."""
+    names = list(odds)
+    least = np.minimum(1.0, np.array(list(odds.values())) * luck ** power)
+    least[0] = 1.0
+    total = 4 * (least - np.append(least[1:], 0.0)) + 0.15
+    for past, counts in ((others, 1.0), (own, 3.0)):
+        for at, got in past: total[names.index(got)] += counts * np.exp(-0.5 * (np.log(at / luck) / spread) ** 2)
+    return dict(zip(names, total / total.sum()))
+
+def estimate(luck, world, rarity):
+    """(size chances, mutation chances, low, middle and high money a second or None)."""
+    past = aim.data["hatches"]
+    sizes = chances(size_odds, luck, 0.35, 1.2, [(at, z) for at, z, _ in past], [(at, z) for at, z, _ in filmed])
+    kinds = chances(mutation_odds, luck, 0.15, 3.0, [(at, m) for at, _, m in past], [(at, m) for at, _, m in filmed])
+    slots = [i for _, place, i, rare in animal_list if place == world and rare == rarity]
+    if world not in WORLD_MONEY or not slots: return sizes, kinds, None
+    worth = sorted((WORLD_MONEY[world] * SLOTS[i] * (SIZES[s] + MUTATIONS[m]), a * b)
+                   for i in slots for s, a in sizes.items() for m, b in kinds.items())
+    total = np.cumsum([p for _, p in worth])
+    return sizes, kinds, [worth[int(np.searchsorted(total, total[-1] * part))][0] for part in (0.2, 0.5, 0.8)]
+
+def money(n):
+    for unit, name in ((1e18, "Qi"), (1e15, "Qa"), (1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if n >= unit: return f"${n/unit:.3g}{name}"
+    return f"${n:.0f}"
+
+hatch = {"at": 0.0, "world": None, "rarity": None, "floor": None, "luck": 0, "last": 0, "got": None, "names": [], "lines": None}
+
+def hatch_start(now):
+    hatch.update(at=now, world=last_shot["world"], rarity=last_shot["rarity"], floor=last_shot["floor"],
+                 luck=0, last=0, got=None, names=[], lines=[("head", "Hit! Rolling the dice")])
+
+def top_two(odds, plain=None):
+    best = sorted(odds.items(), key=lambda o: -o[1])[:2]
+    return ", ".join(f"{name.capitalize() or plain} {p:.0%}" for name, p in best)
+
+def hatch_step(hsv, now):
+    """One look at the dice or the reveal."""
+    hatch["at"] = now
+    luck = read_luck(hsv)
+    if luck:
+        if luck == hatch["last"] and luck > hatch["luck"]:       # seen twice, so not in the middle of a change
+            hatch["luck"] = luck
+            sizes, kinds, worth = estimate(luck, hatch["world"], hatch["rarity"])
+            hatch["lines"] = [("head", f"Luck x{luck:,}"), ("text", f"Size: {top_two(sizes)}"), ("text", f"Type: {top_two(kinds, 'Plain')}")]
+            if worth: hatch["lines"] += [("good", f"Likely {money(worth[1])}/s"), ("dim", f"usually {money(worth[0])} to {money(worth[2])}/s")]
+        hatch["last"] = luck
+        return
+    size, kind, animal, world = read_hatch(hsv)
+    if animal: hatch["names"].append((SIZES.get(size, 0), size, kind, animal, world))
+
+def hatch_ready(prompt_since, now):
+    return bool(hatch["names"]) or now - prompt_since > 1.2
+
+def hatch_done():
+    """Learn from what came out: the odds, and whether the shot was in the right world."""
+    want, names, hatch["world"] = hatch["world"], hatch["names"], None
+    if not want: return
+    if not names:
+        learn_shot(want, hatch["floor"], True)
+        return
+    animal = collections.Counter(n[3] for n in names).most_common(1)[0][0]
+    _, size, kind, _, world = max((n for n in names if n[3] == animal), key=lambda n: n[0])
+    slot = next(i for a, w, i, _ in animal_list if a == animal and w == world)
+    if size:
+        worth = WORLD_MONEY[world] * SLOTS[slot] * (SIZES[size] + MUTATIONS[kind])
+        full = " ".join(x.capitalize() for x in (kind, "" if size == "NORMAL" else size) if x)
+        full = f"{full} {spoken[animal]}".strip()
+        hatch["lines"] = (hatch["lines"] or [])[:1] + [("good", f"Got {full}"), ("text", f"{money(worth)}/s")]
+        if hatch["luck"] > 1: aim.data["hatches"] = (aim.data["hatches"] + [[hatch["luck"], size, kind]])[-300:]
+    floor = hatch["floor"]
+    if world != want and floor and not is_exact(want):
+        # The name says it was another world: never shoot on that floor again while hunting here.
+        look = [(floor[0] - 3) % 180, (floor[1] + 3) % 180, max(0, floor[2] - 12), min(255, floor[3] + 12)]
+        aim.data["wrong"][want] = (aim.data["wrong"].get(want, []) + [look])[-6:]
+    learn_shot(world, floor, True)
+
 def farm_worker():
     last_click_t = 0.0
-    need_equip, paw_t = False, 0.0
+    need_equip, paw_t, paw_tries = False, 0.0, 0
     walk_t, caught_t, shot_t, sell_t, sell_at = 0.0, 0.0, 0.0, 0.0, None
-    walk_kind = None                             # where the next walk starts from
-    last_idle = None
+    walk_kind = "start"                          # where the next walk starts from
+    last_idle, prompt_t = None, 0.0
     while not stop_flag.is_set():
         with state_lock:
             on, teach, state["teach"] = state["farm_on"], state["teach"], None
@@ -1515,11 +1796,11 @@ def farm_worker():
             while time.time() < until and not stop_flag.is_set():     # say it over the game too
                 with state_lock:
                     state["farm_phase"] = text
-                    if place: state["boxes"] = (time.time(), place, [("info", text, place[2]/2, place[3]*0.90, place[2]/2, place[3]*0.90)])
+                    if place: state["panel"] = (time.time(), place, [("head", text)])
                 time.sleep(0.1)
             continue
         if not on:
-            _hold_w(False); walk_t = 0.0
+            _hold_w(False); walk_t, walk_kind = 0.0, "start"
             with state_lock:
                 state["farm_phase"] = "idle"
                 state["focused"] = False
@@ -1532,10 +1813,10 @@ def farm_worker():
                         hunt["world"] = read_world(hsv) or hunt["world"]
                         hunt["want"] = cfg["worlds"][0] if len(cfg["worlds"]) == 1 else hunt["world"]
                         h, w = hsv.shape[:2]
-                        last_idle = ((ox, oy, w, h), [("info", aim_report(hsv), w/2, h*0.90, w/2, h*0.90)])
+                        last_idle = ((ox, oy, w, h), [("head", "Aiming by hand"), ("text", aim_report(hsv))])
                 if last_idle:
-                    with state_lock: state["boxes"] = (time.time(), *last_idle)
-            time.sleep(0.15); continue
+                    with state_lock: state["panel"] = (time.time(), *last_idle)
+            time.sleep(0.25); continue
         focused = focus_roblox_window()
         with state_lock: state["focused"] = focused
         if not focused and not cfg.get("ignore_focus"):
@@ -1564,6 +1845,18 @@ def farm_worker():
             last_click_t = now
             return True
 
+        if last_shot["world"]:
+            hit = hatching(hsv)
+            if hit: hatch_start(now)
+            elif now - last_shot["at"] > 2.5: learn_shot(last_shot["world"], last_shot["floor"], False)
+            if hit or now - last_shot["at"] > 2.5: last_shot["world"] = None
+        prompt = cfg["sub_continue"] and find_continue_prompt(hsv)
+        prompt_t = (prompt_t or now) if prompt else 0.0
+        if hatch["world"]:
+            if prompt or hatching(hsv): hatch_step(hsv, now)
+            elif now - hatch["at"] > 3: hatch_done()     # continued by hand
+        if cfg["show_boxes"] and hatch["lines"] and now - hatch["at"] < 20:
+            with state_lock: state["panel"] = (now, (ox, oy, w, h), hatch["lines"])
         walk_from, walk_t = walk_t, 0.0
         if cfg["sub_sell"] and now - caught_t < 30:      # only offered right after a catch
             if now - sell_t < 6:
@@ -1578,9 +1871,11 @@ def farm_worker():
                 if sell:
                     if still and click_at(sell, "sell: worse animal"): sell_t, sell_at = now, None
                     time.sleep(0.1); continue
-        if cfg["sub_continue"] and find_continue_prompt(hsv):
+        if prompt:
             _hold_w(False)
-            if click_at((w//2, h//2), "continue"): need_equip, paw_t, caught_t, walk_kind = True, 0.0, now, "hatch"
+            if hatch["world"] and not hatch_ready(prompt_t, now): time.sleep(0.05); continue
+            hatch_done()
+            if click_at((w//2, h//2), "continue"): need_equip, paw_t, paw_tries, caught_t, walk_kind = True, 0.0, 0, now, "hatch"
             time.sleep(0.15); continue
         if cfg["sub_shoot"] and scope_active(hsv):
             walk_arrived(now); walk_kind = None
@@ -1588,7 +1883,7 @@ def farm_worker():
             with state_lock:
                 state["farm_phase"] = phase
                 state["clicks"] += fired
-                if cfg["show_boxes"]: state["boxes"] = (now, (ox, oy, w, h), boxes_on_screen(hsv, now, cfg["rarities"]))
+                if cfg["show_boxes"]: state["panel"] = (now, (ox, oy, w, h), panel_lines(now))
             if fired: last_click_t = caught_t = shot_t = now
             time.sleep(0.6 if fired else 0.005); continue
         if hatching(hsv) or now - shot_t < 4:        # the bars take a moment to slide in after a shot
@@ -1616,22 +1911,24 @@ def farm_worker():
         if need_equip and cfg["sub_paw"]:
             if not paw_t:
                 paw = find_paw_button(hsv)
-                if paw and click_at(paw, "opening pet menu"): paw_t = now
+                if paw and click_at(paw, "opening pet menu"): paw_t, paw_tries = now, paw_tries + 1
                 time.sleep(0.15); continue
             if now - paw_t < 3:
                 time.sleep(0.1); continue
-            need_equip = False                       # menu never showed, do not click again
+            paw_t = 0.0                              # menu never showed, click again
+            if paw_tries < 3: continue
+            need_equip = False
         if cfg["sub_walk"]:
             walk_t = walk_from or now
             if now - walk_t > 15:
                 with state_lock: state["farm_phase"] = "stuck: resetting character"
                 reset_character()
                 if nav["kind"]: routes.failed(nav["kind"], nav["tried"])
-                walk_t, walk_kind = 0.0, "reset"
+                walk_t, walk_kind, nav["zoomed"] = 0.0, "reset", False
                 time.sleep(5); continue
             if walk_kind:
                 with state_lock: state["farm_phase"] = "turning to where the strip was"
-                start_walk(walk_kind); walk_kind = None
+                start_walk(None if walk_kind == "start" else walk_kind); walk_kind = None
                 time.sleep(0.1); continue
             phase = walk_step(hsv, now)
             with state_lock: state["farm_phase"] = phase
@@ -1662,49 +1959,46 @@ ICON_FONT = "Segoe MDL2 Assets"
 def F(size, weight="normal"):
     return (UI_FONT, size, weight) if weight != "normal" else (UI_FONT, size)
 
-class Overlay(tk.Toplevel):
-    """Boxes drawn over the game. Clicks go through it and the bot's own pictures leave it out."""
-    colors = {"new": "#ffffff", "far": "#8a8aa0", "checked": "#ff6b81", "info": "#c9b8ff", "read": "#ffb454", "hit": "#3ddc84"}
+class Panel(tk.Toplevel):
+    """Small fixed panel over the game, above the range number. Clicks go through it.
+
+    It stays small and still on purpose: a see-through window over the whole game costs frames,
+    and marks on the animals always trail behind the aim."""
+    colors = {"head": "#c9b8ff", "text": "#f3f2ff", "dim": "#9a9abd", "good": "#3ddc84", "bad": "#ffb454"}
 
     def __init__(self, app):
-        super().__init__(app)
+        super().__init__(app, bg="#101018")
         self.withdraw()
         self.overrideredirect(True)
-        self.attributes("-topmost", True, "-transparentcolor", "#010203")
-        self.canvas = tk.Canvas(self, bg="#010203", highlightthickness=0)
-        self.canvas.pack(fill="both", expand=True)
-        self.hwnd, self.hidden, self.shown, self.place_now = 0, True, False, None
+        self.attributes("-topmost", True)
+        self.rows = [tk.Label(self, bg="#101018", font=(UI_FONT, 11, "bold"), anchor="w", padx=10) for _ in range(9)]
+        self.lines, self.spot, self.hidden = None, None, True
         self.draw()
 
-    def open(self, place):
-        x, y, w, h = place
-        self.geometry(f"{w}x{h}+{x}+{y}")
-        self.deiconify()
-        self.update_idletasks()
-        self.hwnd = int(self.wm_frame(), 16)
-        # see-through for the mouse, never the active window, not in the taskbar
-        user32.SetWindowLongW(self.hwnd, -20, user32.GetWindowLongW(self.hwnd, -20) | 0x20 | 0x80000 | 0x08000000 | 0x80)
-        # Without hiding from capture the bot would see its own boxes, so then draw nothing.
-        self.hidden = bool(user32.SetWindowDisplayAffinity(self.hwnd, 0x11))
-        self.place_now = place
-
     def draw(self):
-        with state_lock: at, place, items = state["boxes"]
-        want = self.hidden and cfg["show_boxes"] and time.time() - at < 0.4
-        if want and (not self.shown or place != self.place_now): self.open(place)
-        if not want and self.shown: self.withdraw()
-        self.shown = want
-        if want and self.hidden:
-            self.canvas.delete("all")
-            for kind, text, left, top, right, bottom in items:
-                color = self.colors[kind]
-                info = kind == "info"            # a line of text, no box
-                if not info: self.canvas.create_rectangle(left, top, right, bottom, outline=color, width=3 if kind == "hit" else 2)
-                label = self.canvas.create_text(left + 4, top - 10, text=text, fill=color, anchor="center" if info else "w",
-                                                font=(UI_FONT, 14 if info else 11, "bold"))
-                self.canvas.create_rectangle(*self.canvas.bbox(label), fill="#101018", outline="")
-                self.canvas.tag_raise(label)
-        self.after(40, self.draw)
+        with state_lock: at, place, lines = state["panel"]
+        if not cfg["show_boxes"] or not self.hidden or time.time() - at > 1.0: lines = None
+        if lines != self.lines:                  # nothing is drawn while nothing changes
+            if lines and self.lines and len(lines) != len(self.lines): self.spot = None
+            for row, line in zip(self.rows, (lines or []) + [None] * len(self.rows)):
+                if line: row.configure(text=line[1], fg=self.colors[line[0]]); row.pack(fill="x", pady=1)
+                else: row.pack_forget()
+            if not lines: self.withdraw(); self.spot = None
+            self.lines = lines
+        if lines and place != self.spot:
+            x, y, w, h = place
+            tall = 8 + 25 * len(lines)
+            self.geometry(f"290x{tall}+{int(x + w*0.008)}+{int(y + h*0.88 - tall)}")
+            self.deiconify()
+            self.update_idletasks()
+            hwnd = int(self.wm_frame(), 16)
+            # see-through for the mouse, never the active window, not in the taskbar
+            user32.SetWindowLongW(hwnd, -20, user32.GetWindowLongW(hwnd, -20) | 0x20 | 0x80000 | 0x08000000 | 0x80)
+            self.attributes("-alpha", 0.9)
+            # Without hiding from capture the bot would see its own panel, so then show nothing.
+            self.hidden = bool(user32.SetWindowDisplayAffinity(hwnd, 0x11))
+            self.spot = place
+        self.after(120, self.draw)
 
 class App(ctk.CTk):
     pages = (("Farm", "\uE768"), ("2x Circle", "\uE815"), ("Keys", "\uE765"))
@@ -1759,8 +2053,9 @@ class App(ctk.CTk):
 
         self.hidden = False
         self.show("Farm")
-        self.overlay = Overlay(self)
+        self.overlay = Panel(self)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.drawn = {}
         self.after(120, self.tick)
 
     def _saved_spot(self):
@@ -1914,7 +2209,7 @@ class App(ctk.CTk):
             self.key_labels[feat] = ctk.CTkLabel(card, text=cfg[feat] or "none", fg_color=PILL, corner_radius=8,
                                                  width=90, height=30, text_color=TEXT, font=F(12, "bold"))
             self.key_labels[feat].pack(side="right", padx=6)
-        self.rebind_lbl = ctk.CTkLabel(page, text="Teach: scope in with one world picked, put the crosshair on bare floor, press the key.",
+        self.rebind_lbl = ctk.CTkLabel(page, text="It learns floors by itself from its shots. These two keys are only for correcting it.",
                                        text_color=MUTED, font=F(12))
         self.rebind_lbl.configure(justify="left")
         self.rebind_lbl.grid(row=4, column=0, sticky="w", padx=4)
@@ -1977,6 +2272,12 @@ class App(ctk.CTk):
         if self.state() == "normal": self._save("window", [self.winfo_x(), self.winfo_y()])
         self.destroy()
 
+    def _put(self, widget, **new):
+        """Change a widget only when something is different: every change redraws it."""
+        if self.drawn.get(widget) != new:
+            self.drawn[widget] = new
+            widget.configure(**new)
+
     def tick(self):
         with state_lock:
             hov = state["hover_on"]; farm = state["farm_on"]
@@ -1984,19 +2285,19 @@ class App(ctk.CTk):
             ph = state["farm_phase"]
             clks = state["clicks"]; err = state["error"]
         for btn, on in ((self.farm_btn, farm), (self.hover_btn, hov)):
-            btn.configure(text="Stop" if on else "Start", fg_color=STOP if on else ACCENT,
+            self._put(btn, text="Stop" if on else "Start", fg_color=STOP if on else ACCENT,
                           hover_color="#c23b51" if on else HOVER)
-        self.farm_phase_lbl.configure(text=ph, text_color=TEXT if farm else MUTED)
+        self._put(self.farm_phase_lbl, text=ph, text_color=TEXT if farm else MUTED)
         if not hov: text, color = "off", MUTED
         elif not foc: text, color = "can't find Roblox, open the game", WARN
         elif det: text, color = "on the circle", ON_GREEN
         else: text, color = "watching for the next one", TEXT
-        self.hover_state.configure(text=text, text_color=color)
-        for label, value in zip(self.stats, coach.stats(time.time())): label.configure(text=value)
-        self.error_lbl.configure(text=err)
-        self.update_lbl.configure(text="Update available" if state["update"] else "")
+        self._put(self.hover_state, text=text, text_color=color)
+        for label, value in zip(self.stats, coach.stats(time.time())): self._put(label, text=value)
+        self._put(self.error_lbl, text=err)
+        self._put(self.update_lbl, text="Update available" if state["update"] else "")
         running = hov or farm
-        self.status_pill.configure(text=f"running, {clks} clicks" if running else "idle",
+        self._put(self.status_pill, text=f"running, {clks} clicks" if running else "idle",
                                    fg_color=ACCENT if running else PILL)
         if running != self.hidden:
             # The window stays on top of the game, so keep it out of the bot's own pictures while it runs.
@@ -2038,8 +2339,11 @@ update_url = "https://raw.githubusercontent.com/B0LLASS/ClickBot/main/click_bot.
 
 def main():
     rebuild_hotkeys()
-    kb.Listener(on_press=on_key).start()
-    ms.Listener(on_click=on_click).start()
+    cv2.setNumThreads(2)                         # leave the processor to the game
+    kernel = ctypes.windll.kernel32
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel.SetPriorityClass(ctypes.c_void_p(kernel.GetCurrentProcess()), 0x4000)     # below normal
+    threading.Thread(target=keep_running, args=(hotkey_worker,), daemon=True).start()
     threading.Thread(target=keep_running, args=(hover_worker,), daemon=True).start()
     threading.Thread(target=keep_running, args=(farm_worker,), daemon=True).start()
     threading.Thread(target=keep_running, args=(update_worker,), daemon=True).start()
