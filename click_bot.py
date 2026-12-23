@@ -355,6 +355,13 @@ def strip_at(hsv, sw, least):
     if np.percentile(bend, 80) > 6: return None    # fences are scattered, the ledge is straight
     return (int((left + right) / 2 * w/sw), int(np.median(ys) * h/sh))
 
+def hatching(hsv):
+    """The black bars across the top and bottom that stay up for the whole hatch."""
+    h, w = hsv.shape[:2]
+    bars = [hsv[int(h*0.03):int(h*0.075), int(w*0.30):int(w*0.70), 2]]
+    bars += [hsv[int(h*0.94):int(h*0.98), int(w*a):int(w*b), 2] for a, b in ((0.08, 0.38), (0.62, 0.92))]
+    return all((bar < 25).mean() > 0.95 for bar in bars)
+
 def scope_active(hsv):
     # The middle of each side is black only in the scope, not on reveal screens.
     h, w = hsv.shape[:2]
@@ -1020,7 +1027,7 @@ def scope_step(hsv, rarities, now, worlds=()):
 def farm_worker():
     last_click_t = 0.0
     need_equip, paw_t = False, 0.0
-    walk_t, caught_t, sell_t, sell_at = 0.0, 0.0, 0.0, None
+    walk_t, caught_t, shot_t, sell_t, sell_at = 0.0, 0.0, 0.0, 0.0, None
     while not stop_flag.is_set():
         with state_lock:
             on = state["farm_on"]
@@ -1081,8 +1088,13 @@ def farm_worker():
             with state_lock:
                 state["farm_phase"] = phase
                 state["clicks"] += fired
-            if fired: last_click_t = caught_t = now
+            if fired: last_click_t = caught_t = shot_t = now
             time.sleep(0.6 if fired else 0.005); continue
+        if hatching(hsv) or now - shot_t < 4:        # the bars take a moment to slide in after a shot
+            _hold_w(False)
+            if now - caught_t < 60: caught_t = now   # SELL? comes after the hatch
+            with state_lock: state["farm_phase"] = "waiting for hatch"
+            time.sleep(0.1); continue
         leave = find_leave_button(hsv)
         if leave:
             if click_at(leave, "leaving training area"):
