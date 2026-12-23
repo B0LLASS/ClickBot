@@ -311,6 +311,21 @@ def scope_range(hsv):
     rows = np.flatnonzero(span > w*0.017)        # the knob is wider than the bar
     return None if len(rows) < 4 else (y0 + rows.mean()) / h
 
+def max_range_height(hsv):
+    """How far down the view the red MAX RANGE sign sits (0 to 1), or None."""
+    hsv = cv2.resize(hsv, (1920, hsv.shape[0] * 1920 // hsv.shape[1]), interpolation=cv2.INTER_NEAREST)
+    h, w = hsv.shape[:2]
+    x0 = int(w*0.27)
+    roi = hsv[:, x0:int(w*0.73)]
+    red = ((roi[..., 0] <= 8) | (roi[..., 0] >= 174)) & (roi[..., 1] > 150) & (roi[..., 2] > 190)
+    dark = cv2.dilate((roi[..., 2] < 50).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    m = cv2.morphologyEx((red & dark).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 25), np.uint8))
+    n, _, stats, _ = cv2.connectedComponentsWithStats(m)
+    for x, y, bw, bh, area in stats[1:]:
+        if w*0.09 < bw < w*0.2 and 4 < bw/bh < 9 and area > 0.35 * bw * bh:
+            return (y + bh/2) / h
+    return None
+
 def find_rarity(hsv, enabled):
     # The game labels only the animal under the crosshair, just above centre.
     h, w = hsv.shape[:2]
@@ -526,7 +541,8 @@ def walk_step(hsv, now):
     turn_camera(nav["off"] or 1, 0.12)
     return "search: looking for strip"
 
-aim = {"x": 0, "dir": 1, "row": 0, "seen": None}
+aim = {"x": 0, "dir": 1, "row": 0, "seen": None, "sign": False}
+sign_rows = (0.43, 0.39, 0.35)   # where to hold the MAX RANGE sign; smaller aims lower
 
 def scope_step(hsv, rarities):
     """One look through the scope. Returns (phase, fired)."""
@@ -534,7 +550,7 @@ def scope_step(hsv, rarities):
     if knob is None or knob > 0.36:
         # Never shoot before max range: a lower knob aims at an earlier world.
         _hold_w(True)
-        aim.update(x=0, dir=1, row=0, seen=None)
+        aim.update(x=0, dir=1, row=0, seen=None, sign=False)
         return "scope: going to best world", False
     _hold_w(False)
     name = find_rarity(hsv, rarities)
@@ -546,15 +562,22 @@ def scope_step(hsv, rarities):
         aim["seen"] = name
         return f"locking on:{name}", False
     aim["seen"] = None
+    sign = max_range_height(hsv)
+    tilt = 0
+    if sign is not None:
+        aim["sign"] = True
+        off = sign - sign_rows[aim["row"] % 3]
+        if abs(off) > 0.015:
+            tilt = int(np.clip(off * hsv.shape[0] * 0.15, -12, 12))
     # shortcut: fixed sweep size, tune if the scope pans too far or too little
-    step = 10 * aim["dir"]
-    hid_move(step, 0)
+    step = 0 if abs(tilt) > 6 else 10 * aim["dir"]
+    hid_move(step, tilt)
     aim["x"] += step
     if abs(aim["x"]) >= 400 and aim["x"] * aim["dir"] > 0:
         aim["dir"] *= -1
-        down = 1 if aim["row"] < 3 else -1
-        hid_move(0, 20 * down)
-        aim["row"] = aim["row"] + 1 if aim["row"] < 5 else 0
+        if not aim["sign"]: hid_move(0, 20 if aim["row"] < 3 else -20)
+        aim["row"] = (aim["row"] + 1) % 6
+        aim["sign"] = False
     return "scope: scan for target", False
 
 def farm_worker():
