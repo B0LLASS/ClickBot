@@ -71,7 +71,38 @@ def _bez(p0, p1, p2, p3, t):
     return (u*u*u*p0[0] + 3*u*u*t*p1[0] + 3*u*t*t*p2[0] + t*t*t*p3[0],
             u*u*u*p0[1] + 3*u*u*t*p1[1] + 3*u*t*t*p2[1] + t*t*t*p3[1])
 
+view = {"at": (0, 0), "tall": 0, "wide": 0, "paw": None}      # where the Roblox picture is on the screen
+# Buttons to stay off: left, top, right, bottom in view heights. Below zero counts from the right side of the view.
+KEEP_OUT = ((0.0, 0.36, 0.14, 0.69),             # Shop and Index
+            (0.0, 0.0, 0.42, 0.06),              # Roblox top bar
+            (-0.265, 0.40, 0.0, 0.489),          # Xmas Pass. The paw starts right below it, at 0.499
+            (-0.30, 0.80, 0.0, 0.96))            # x2 Range
+
+def menu_buttons():
+    """The zones to stay off in screen points."""
+    (left, top), tall, wide = view["at"], view["tall"], view["wide"]
+    for a, b, c, d in KEEP_OUT:
+        side = left + wide if a < 0 else left
+        yield side + a * tall, top + b * tall, side + c * tall, top + d * tall
+
+def on_menu_button(x, y):
+    """The zone this screen point is in, or None. Never clicked, never crossed."""
+    if not view["tall"]: return None
+    paw = view["paw"]                            # it sits right under Xmas Pass, and where it was seen counts more
+    if paw and max(abs(x - paw[0]), abs(y - paw[1])) < 0.045 * view["tall"]: return None
+    return next((z for z in menu_buttons() if z[0] <= x < z[2] and z[1] <= y < z[3]), None)
+
+def beside_buttons(x, y):
+    """The point itself, or the closest one outside those buttons and still in the view."""
+    zone = on_menu_button(x, y)
+    if zone is None: return x, y
+    (left, top), (a, b, c, d) = view["at"], zone
+    out = [(a - 2, y), (c + 1, y), (x, b - 2), (x, d + 1)]
+    out = [p for p in out if left <= p[0] < left + view["wide"] and top <= p[1] < top + view["tall"]]
+    return min(out, key=lambda p: abs(p[0] - x) + abs(p[1] - y))
+
 def human_move(target, duration=None):
+    target = beside_buttons(*target)
     start = cursor()
     dx = target[0] - start[0]; dy = target[1] - start[1]
     dist = (dx*dx + dy*dy) ** 0.5
@@ -89,7 +120,7 @@ def human_move(target, duration=None):
         t = i / steps
         t = t * t * (3 - 2 * t)
         bx, by = _bez(start, c1, c2, target, t)
-        bx += random.uniform(-0.4, 0.4); by += random.uniform(-0.4, 0.4)
+        bx, by = beside_buttons(bx + random.uniform(-0.4, 0.4), by + random.uniform(-0.4, 0.4))
         hid_move(int(bx) - cx, int(by) - cy)
         cx, cy = int(bx), int(by)
         time.sleep(duration / steps)
@@ -681,12 +712,28 @@ def find_floor(hsv, sign):
     floor = np.median(rows[first:first+3], axis=0)
     return float(floor[0]), float(floor[1]), top, 0.75 - (sign or 0.0)   # end not seen: trust only what was seen
 
-FLOOR_LOOKS = {              # hue and saturation limits of floors that look alike
-    "Kingdom": (80, 95, 185, 255),
-    "Myth":    (80, 95, 40, 184),
-    "Alien Planet": (138, 150, 110, 195),     # in reach only: behind the range wall it is 205 and up
+FLOOR_LOOKS = {              # hue and saturation limits, from near and pale to far and strong
+    "Farm":       (49, 63, 140, 255),
+    "Forest":     (39, 49, 165, 255),
+    "Savanna":    (25, 36, 180, 255),
+    "Jungle":     (72, 83, 155, 255),
+    "Desert":     (27, 38, 75, 212),
+    "Snow":       (84, 104, 15, 180),
+    "Swamp":      (35, 48, 185, 255),
+    "Ocean":      (83, 95, 170, 255),
+    "Deep Sea":   (108, 127, 170, 255),
+    "Dino":       (40, 55, 175, 255),
+    "Circus":     (25, 37, 160, 255),
+    "Spooky":     (131, 149, 150, 255),
+    "Volcano":    (176, 11, 95, 235),
+    "Sakura":     (42, 57, 130, 240),
+    "Robot City": (88, 103, 130, 250),
+    "Kingdom":    (80, 95, 174, 255),
+    "Myth":       (80, 95, 40, 173),
+    "Alien Planet": (138, 150, 110, 255),     # strongest close to the range wall, animals there were hit too
+    "Subzero":    (96, 107, 30, 130),         # behind the red range wall the ice looks purple, hue 118 to 128
 }
-exact_looks = ("Alien Planet",)               # the look alone tells what can be hit, from any angle
+exact_looks = ("Alien Planet", "Subzero")               # the look alone tells what can be hit, from any angle
 
 def floor_look(world):
     return aim.data["floors"].get(world) or FLOOR_LOOKS.get(world)
@@ -696,6 +743,7 @@ def is_exact(world):
 
 def matches_look(hue, sat, look):
     low, high, pale, strong = look            # low can be above high: reds go around the hue circle
+    pale, strong = max(0, int(pale)), min(255, int(strong))      # numpy 2.1 crashes on limits a byte cannot hold
     return ((np.int16(hue) - low) % 180 <= (high - low) % 180) & (sat >= pale) & (sat <= strong)
 
 def right_look(floor, world):
@@ -862,6 +910,7 @@ state = {
     "teach":      None,
     "update":     False,
     "panel":      (0.0, (0, 0, 0, 0), None),
+    "scope":      (0.0, (0, 0, 0, 0)),     # when and where the scope was last seen, for the boxes
     "panel_off":  0.0,       # since when captures can't see the panel, 0 = they can
     "panel_tall": 290, "under_panel": 0.0,      # when a purple circle was last seen under it
     "clicks":     0,
@@ -917,6 +966,7 @@ def grab_window():
     l, t = origin.x, origin.y
     r, b = l + rect.right, t + rect.bottom
     if rect.right < 400 or rect.bottom < 300: return None, 0, 0
+    view.update(at=(l, t), tall=rect.bottom, wide=rect.right)
     with _cam_lock:
         if _cam is None:
             try:
@@ -1030,8 +1080,8 @@ def hover_worker():
         spot = coach.step(now, found, ((cx - ox) / h, (cy - oy) / h), w / h)
         with state_lock:
             state["detected"] = spot is not None
-        if spot:
-            hit = int(spot[0] * h) + ox, int(spot[1] * h) + oy
+        hit = spot and (int(spot[0] * h) + ox, int(spot[1] * h) + oy)
+        if hit and not on_menu_button(*hit):
             if abs(cx - hit[0]) > 25 or abs(cy - hit[1]) > 25:
                 human_move((hit[0] + random.randint(-3, 3),
                             hit[1] + random.randint(-3, 3)))
@@ -1163,6 +1213,14 @@ def ledge_way(ledge, shape):
     who is always in the middle of the view, to the closest part of the ledge."""
     me = ground(0.5, 0.54, shape)
     a, b = np.array(ledge[0]), np.array(ledge[1])
+    ends = ground(*a, shape), ground(*b, shape)
+    along = ends[1] - ends[0]
+    at = float((me - ends[0]) @ along / max(1e-6, along @ along))
+    if not 0 <= at <= 1 and np.linalg.norm(me - ends[0] - at * along) < 1.5:
+        # Beside the end of the strip, where the wall corner is: walk out over the grass first, then step on it.
+        across = ground(*ledge[2], shape) - ground(*((a + b) / 2), shape)
+        near = ends[0] + along * (0.25 if at < 0.5 else 0.75)
+        return heading(near - 0.35 * across / max(1e-6, np.linalg.norm(across)) - me)
     ways = [ground(*(a + (b - a) * t), shape) - me for t in np.linspace(0.12, 0.88, 9)]
     way = min(ways, key=np.linalg.norm)
     across = ground(*ledge[2], shape) - ground(*((a + b) / 2), shape)
@@ -1260,7 +1318,7 @@ class AimMemory:
     """What was learned about aiming: mouse sensitivity, and where animals were met."""
     def __init__(self, path):
         self.path, self.data = path, {"gain": None, "met": [], "floors": {}, "wrong": {},
-                                     "shots": {}, "auto": [], "hatches": [], "score": []}
+                                     "shots": {}, "auto": [], "hatches": [], "score": [], "best": None, "looks": {}}
         try:
             with open(path, encoding="utf-8") as f: self.data.update(json.load(f))
         except Exception: pass
@@ -1295,7 +1353,8 @@ def new_hunt():
             "glide": None, "sign": None, "floor": None, "feet": None, "tries": 0,
             "hold": 0.0, "want": None, "came": 0.0,
             "side": None, "from": None, "sent": [0.0, 0.0], "shown": 0, "pic": 0.0,
-            "checked": [], "blind": 0, "fresh": True, "stale": 0, "empty": 0, "lost": False, "ups": 0}
+            "checked": [], "blind": 0, "fresh": True, "stale": 0, "empty": 0, "lost": False, "ups": 0, "settled": 0,
+            "animals": [], "scanned": 0.0, "goal": None}
 
 hunt = new_hunt()
 
@@ -1351,6 +1410,208 @@ def moving_animals(before, after, scale):
               st[2] * scale, st[3] * scale) for (x, y), st in zip(centres[1:], stats[1:])
              if st[cv2.CC_STAT_AREA] > 120]
     return sorted(found, key=lambda t: t[0]**2 + t[1]**2)[:6]
+
+view_side = 480                                  # the scope is looked at in this size
+view_part = 0.42                                 # half of it, in parts of the picture height
+# Plants on the floor are no animals: hue low, high, lowest saturation and brightness.
+SCENERY = {"Alien Planet": ((68, 82, 175, 150), (44, 62, 100, 170))}
+
+def scope_objects(hsv):
+    """Everything standing on the wanted floor: (numbered areas, how many pixels of each on it, colour of each pixel,
+    real pixels per view pixel, where the floor is, box of each area).
+
+    The floor of a room is one clean shape without dents, so what is in that shape and not floor stands on it."""
+    H, W = hsv.shape[:2]
+    half, c = int(H * view_part), view_side // 2
+    v = cv2.resize(hsv[H//2-half:H//2+half, W//2-half:W//2+half], (view_side, view_side), interpolation=cv2.INTER_AREA)
+    k = 2 * half / view_side
+    for a in (v, v.transpose(1, 0, 2)):          # paint over the crosshair lines
+        line = a[c-3:c+4]
+        dark = line[..., 2] < 70
+        line[dark] = a[c+4:c+11][dark]
+    hue, sat, val = v[..., 0], v[..., 1], v[..., 2]
+    look = floor_look(hunt["want"])
+    if look is None and hunt["floor"]: look = ((hunt["floor"][0] - 9) % 180, (hunt["floor"][0] + 9) % 180, hunt["floor"][1] - 70, hunt["floor"][1] + 60)
+    if look is None: return None
+    yy, xx = np.ogrid[:view_side, :view_side]
+    inside = (yy - c) ** 2 + (xx - c) ** 2 < (c * 0.435 / view_part) ** 2
+    top = int((hunt["sign"] + wall_gap - 0.5) * H / k + c) if hunt["travel"] == "top" and hunt["sign"] is not None else int(0.36 * view_side)
+    top = min(view_side - 1, max(0, top))
+    floor = (matches_look(hue, sat, look) & inside & (val > 90)).astype(np.uint8)
+    floor[:top] = 0
+    solid = cv2.morphologyEx(floor, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    n, parts, stats, _ = cv2.connectedComponentsWithStats(cv2.morphologyEx(solid, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8)))
+    if n < 2: return None
+    big = np.flatnonzero(stats[:, 4] > 0.12 * stats[1:, 4].max())
+    good = np.isin(parts, big[big > 0]) & (solid > 0)
+    if np.count_nonzero(good) < 400: return None
+    rows = np.flatnonzero(good.any(axis=1))      # the first and last of each row are enough for the outline
+    points = np.concatenate([np.stack([rows, good[rows].argmax(axis=1)], 1), np.stack([rows, view_side - 1 - good[rows, ::-1].argmax(axis=1)], 1)])
+    shape = np.zeros((view_side, view_side), np.uint8)
+    cv2.fillConvexPoly(shape, cv2.convexHull(points[:, ::-1].astype(np.int32)), 1)
+    shape = cv2.erode(shape, np.ones((3, 3), np.uint8))
+    plant = np.zeros(hue.shape, bool)
+    for low, high, strong, light in SCENERY.get(hunt["want"], ()): plant |= (hue >= low) & (hue <= high) & (sat >= strong) & (val >= light)
+    bare = matches_look(hue, sat, (look[0], look[1], look[2] - 45, 255))         # its paler tiles are no animals either
+    on_floor = (shape > 0) & ~bare & (floor == 0) & (val > 24) & ~plant  # doorways are black
+    # Heads reach above the floor: add what is not a big plain area there.
+    color = (hue // 6).astype(np.uint8) * 3 + np.clip((sat.astype(np.int16) - 40) // 80, 0, 2).astype(np.uint8)
+    color[sat < 40] = 90 + (val[sat < 40] > 120)
+    color[val < 45] = 92
+    share = np.bincount(color[inside], minlength=93) / inside.sum()
+    room = share > 0.025
+    for i in np.flatnonzero(share[:90] > 0.025):
+        for j in (i-3, i+3, i-1, i+1):
+            if 0 <= j < 90 and share[j] > 0.006: room[j] = True
+    above = (shape == 0) & inside & ~room[color] & (val > 24) & ~plant
+    above[:max(0, top - 40)] = False
+    mask = cv2.morphologyEx((on_floor | above).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    n, labels, places, _ = cv2.connectedComponentsWithStats(mask)
+    standing = np.bincount(labels[on_floor & (mask > 0)], minlength=n)
+    label = (slice(c - 34, c - 6), slice(c - 44, c + 44))        # the rarity text hides colours there
+    color[label] = np.where(val[label] < 60, 93, color[label])
+    return labels, standing, color, k, shape, places
+
+def see_animals(hsv):
+    """Everything on the wanted floor in the whole scope, moving or not:
+    [(x, y, feet, box, looks)] in real pixels from the crosshair, x and y are where to aim."""
+    seen = scope_objects(hsv)
+    if seen is None: return []
+    labels, standing, color, k, ground, places = seen
+    c, out = view_side / 2, []
+    apart = int(0.07 * hsv.shape[0] / k)
+    for i in range(1, len(standing)):
+        if standing[i] < 45: continue
+        x, y, w, h = places[i, :4]
+        if w < 7 or h < 8 or w > 0.75 * view_side: continue
+        one = labels[y:y+h, x:x+w] == i
+        # Animals in front of each other are one area: aim at every thick part of it.
+        thick = cv2.distanceTransform(np.pad(one, 1).astype(np.uint8), cv2.DIST_L2, 3)[1:-1, 1:-1]
+        rest, spots, best = thick.copy(), [], thick.max()
+        while len(spots) < 4 and rest.max() >= max(3, 0.55 * best):
+            py, px = np.unravel_index(rest.argmax(), rest.shape)
+            spots.append((px, py))
+            cv2.circle(rest, (int(px), int(py)), int(max(apart, 1.8 * thick[py, px])), 0, -1)
+        if not spots: continue
+        gy, gx = np.mgrid[:h, :w]
+        owner = np.argmin([np.hypot(gx - px, gy - py) for px, py in spots], axis=0)
+        for j, (px, py) in enumerate(spots):
+            part = one & (owner == j)
+            ys, xs = np.nonzero(part)
+            x0, x1, y0, y1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+            foot = slice(max(0, y + y1 - 6), y + y1), slice(x + x0, x + x1)
+            if not ground[foot].any(): continue                  # stands in a nearer world, only its head is over this floor
+            if len(ys) < 60 or x1 - x0 < 6 or y1 - y0 < 8 or (x1 - x0) > 6 * (y1 - y0): continue
+            out.append(((x + px - c) * k, (y + py - c) * k, (y + y1 - c) * k,
+                        ((x + x0 - c) * k, (y + y0 - c) * k, (x + x1 - c) * k, (y + y1 - c) * k), looks_of(color[y:y+h, x:x+w], part)))
+    return out
+
+def looks_of(color, mask):
+    """How much of each colour an animal has, blurred over neighbouring colours so light matters less."""
+    n = np.bincount(color[mask], minlength=94).astype(np.float32)[:93]
+    hues = n[:90].reshape(30, 3)
+    hues = hues + 0.5 * (np.roll(hues, 1, 0) + np.roll(hues, -1, 0))
+    n = np.sqrt(np.concatenate([hues.ravel(), n[90:]]))
+    return n / max(1e-6, float(np.linalg.norm(n)))
+
+def close_up(hsv):
+    """Looks of what is right under the crosshair, or None."""
+    seen = scope_objects(hsv)
+    if seen is None: return None
+    labels, color = seen[0], seen[2]
+    c = view_side // 2
+    near = labels[c-5:c+16, c-8:c+9]
+    if not (near > 0).any(): return None
+    one = labels == np.bincount(near[near > 0]).argmax()
+    one[:c-60] = False; one[c+100:] = False; one[:, :c-60] = False; one[:, c+60:] = False
+    return looks_of(color, one) if one.sum() > 50 else None
+
+START_LOOKS = {"Alien Planet": {                # learned from recordings, so the first hunt knows something
+    "Cosmic": ["AAAAAwAABAAAAwMABRYcCys3DjRCETE2GSodISMMIx0JIRcGIRMFIRMFHxYMHxsfIiMpIysgISwTHyohGykxFCUwDiAkCBgZAw8QBAgIAwADAAAAAAAAAAAABhAR", "AAAABAAADAAAEQAADgAAEgAGGAAVFAkeDA0cCBAaABUYBBsSCSwSCz0vCT5QBi9YBilABC4mAC0eACYeACQ3ACNEABkzAAwUAAAGAAAAAAAAAAAAAAAAAAAAAAAA", "AwYAAwQABQMABgAEBAUYAwoqBA0tBg8jCBMYDBoREh0MFRsLFhgMFhYKGBgsGyBcHChsGSdMFB0hJBQdLxMeIxUfDxUjCg8kBgobBgcMBQYABAsABA8ABAwACwAA", "AwUCChUCDx0CDhYFCQsXBgw3BhRIBxk4CRkcDRcRDhcNDBkMCx0NCx8aDCA5ECBJGCA4HDIZIUwPJE8KGjcJDhwLDBYPCBERAwoNAQYFAAQBAAwAABEAAAwCBhUJ"],
+    "Ethereal": ["CxAbFSAVGCoLFCAMDg0LDQcIDAUGDQMHDAMJCwUJCwcICwcICgcICQkIChUrDCBODCNWCyY9Dy0dEzIjFDUyFzQxGS8iEyYXCxoVCxMRChANBhUMAhoMAxYUACwM", "EV0jG1IeGkEXDzEUBxwMBxoFBRcHBRMHCgwHCwoFDg8AEhAFDg0JBw8JBxEJCRMQChUUBxMRABANBxQMFBsLHh4HHhsFGBUHFRUHExkJEh4MESERDCAXBUUfDGcA", "AAMFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQDAAcOAAkWBBInBiJJEjJnLDZlPC8+NCYOJCAFHB0IGyIRGiEcERUfBAYWAAQJAAQGAAUIAAcJAAUIBSoK", "AAAAAAAAAAAAAAAAAAAABgcDCxAGDBYIDhcGEBUDERYAEhYAERYHEhoRFSctFjU6GDkrGzQQGywMHTErHj1AHEc6FkYkDjUTBh8HAA8AAAAAAAAAAAAAAAAAAAYi", "AAgEAAADAAAAAAAAAAQAAwcFBRAJCBoLChsKDRcIEBQFERQEERUDEBkMECciEjMtFzIkGykSHScTHi8tHztBK0Y9NEUpJjEZDBcQAAsKAA0HABUIABkJABQHAAcR"],
+    "Ancient": ["DBMJJ0QOPF4OOEkJJB0CFAsCEgkDEgkCEQcFEAUJEAUJEwYGFAkCFRUHFDcuEkhAEDcwEBoNEBQCDxIEERIJFBIRFBEZEBAbDQ8XDhARDg4MCQkJBAIJAAIHBRET", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAQGAAgdABtLACprAzBkBDA/BC4aBSkKBiYyBSdOBCVIAhsqAAwQAAMAAAAAAAAAAAAAAAAAAAAJ", "DxMNK1EfP3cmOWQaJC4GGQ0AFgwAEwkAEwgAFA0AFRMGFRUIExYJERgOEB0SDx0QChcJCxIADQ8ADA0ACRYIDR0MEhkKEQ0GCwYGBwgGBAYHAAAJAAAKBAQICjYA", "Bw0JFywOIj0OHy8IExMCDAkFCw4KCxUMDhUIDxIEEBAGERMJEx0RFConFDpDFkJLHDc2ICgWHyIHGx8DGyEMGSkXEysdDB8bCQ0TCAoNBgkLBAYJAwIHAQUFAhAL", "BhcJGz4NLFQNLUMKICIIFx8QFSMWFRwUFxQNGBMJFhMIFRIKFRMKFBcIEigkDzE0DyUoERYOERUEFR8FGigOFyIhEBgqDBQiCxQZCxUVCRkPBhoPBBQMAgwHAyMG"],
+    "Divine": ["AAAHAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIHABwPExwTIBsSMCwYWlgma2wqR0sdBRISAAAPABcM", "FQ4BKCcCMjUBKCgAFg4AEQUAEAMADwMADwQADwQAEQMAEgQAEwYAExMYETJHDkNhDDhPDSgnDyMPEB0BEBsBER4KDx4SCxgVDhIRFhsNGSAMFBcLDwcHDgQEAA8L"],
+    "nothing": ["AAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQABAcACQcADQQADwAADQAACwYACgoABgoAAAoAAAsEAA4HAA5YAA2YAAuYAAdZAAAQAAAOAAALAAANAAAPAAAMAAAA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABgYADA8AEBMAERYLFB0PGCALGB0AGRcAHBEAIhMAPlUAUHsJQGUdHzQnDxwdBgYJAAAAAAAAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM1AAU38AUHgQNU8XGycQBwAAAAAAAAAAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA0AACUZCDEnCykiCB4SAB0GAB4AACBGAByDABSOAAtaAAASAAAAAAAAAAAAAAAAAAAAAAAA"],
+}}
+NOTHING = "nothing"                              # looks of things that never show a rarity
+
+class LooksMemory:
+    """How the animals of each world look, learned from close-ups. It only decides who is checked first:
+    the rarity the game shows over an animal still decides the shot."""
+    def __init__(self): self.known, self.of = {}, None
+
+    def load(self):
+        if self.of is not aim: self.of, self.known = aim, {
+            world: {name: [np.frombuffer(base64.b64decode(v), np.uint8) / 255 for v in vs] for name, vs in kinds.items()}
+            for world, kinds in {w: {**START_LOOKS.get(w, {}), **aim.data["looks"].get(w, {})} for w in {*START_LOOKS, *aim.data["looks"]}}.items()}
+        return self.known
+
+    def guess(self, looks):
+        """{name: chance} for these looks. What is like nothing known stays under 1 in total."""
+        kinds = self.load().get(hunt["want"])
+        if not kinds: return {}
+        near = {name: float(np.max(np.stack(vs) @ looks)) for name, vs in kinds.items() if vs}
+        power = {name: np.exp((n - 0.86) / 0.03) for name, n in near.items()}
+        total = 1.0 + sum(power.values())
+        return {name: float(v / total) for name, v in power.items()}
+
+    def learn(self, hsv, name):
+        """Remember the thing under the crosshair as this rarity, with a small picture to look at."""
+        looks = close_up(hsv)
+        if looks is None or not hunt["want"]: return
+        mine = self.load().setdefault(hunt["want"], {}).setdefault(name, [])
+        if mine and float(np.max(np.stack(mine) @ looks)) > 0.985: return           # knows it already
+        mine.append(np.round(looks * 255).astype(np.uint8) / 255)
+        del mine[:-12]
+        aim.data["looks"].setdefault(hunt["want"], {})[name] = [base64.b64encode(np.round(v * 255).astype(np.uint8).tobytes()).decode() for v in mine]
+        aim.save()
+        if name != NOTHING: save_close_up(hsv, name)
+
+    def count(self): return sum(len(vs) for kinds in self.load().values() for name, vs in kinds.items() if name != NOTHING)
+
+looks_memory = LooksMemory()
+
+def save_close_up(hsv, name):
+    """Keep the last 12 close-ups of each rarity of a world."""
+    folder = os.path.join(HERE, "animals")
+    os.makedirs(folder, exist_ok=True)
+    h, w = hsv.shape[:2]
+    r, start = int(h * 0.13), f"{hunt['want']} {name} "
+    mine = {f: os.path.getmtime(os.path.join(folder, f)) for f in os.listdir(folder) if f.startswith(start)}
+    free = [f for f in (f"{start}{i:02d}.jpg" for i in range(12)) if f not in mine]
+    img = cv2.cvtColor(hsv[h//2-r:h//2+r, w//2-r:w//2+r], cv2.COLOR_HSV2BGR)
+    cv2.imwrite(os.path.join(folder, free[0] if free else min(mine, key=mine.get)), img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+
+def scan(hsv, now, rarities):
+    """Look at the whole scope: where every animal is now and what it looks like. Fills hunt["animals"]."""
+    x, y = hunt["pos"]
+    h, out = hsv.shape[0], []
+    for a, b, feet, box, looks in see_animals(hsv):
+        chance = looks_memory.guess(looks)
+        name = max(chance, key=chance.get) if chance else None
+        wanted = sum(v for n, v in chance.items() if n in rarities)
+        if chance.get(NOTHING, 0) > 0.8: continue
+        rank = 0 if wanted > 0.5 else 2 if sum(chance.values()) - wanted > 0.75 else 1
+        out.append({"x": x + a, "y": y + b, "tall": (feet - b) / h, "rank": rank, "name": name if name != NOTHING else None,
+                    "sure": wanted if rank == 0 else chance.get(name, 0.0), "box": (box[0] + x, box[1] + y, box[2] + x, box[3] + y)})
+    hunt.update(animals=out, scanned=now)
+    return out
+
+def to_check(now, h):
+    """Animals nobody looked at yet, best first: (x, y, height above the feet, rank)."""
+    x, y = hunt["pos"]
+    left = not_checked([(a["x"], a["y"], a["tall"], a["rank"]) for a in hunt["animals"]], now, h)
+    return sorted(left, key=lambda a: (a[3], np.hypot(a[0] - x, a[1] - y)))
+
+def in_the_way(hsv):
+    """True when something nearer stands right beside the crosshair: it could walk into the bullet."""
+    feet, seen = find_feet(hsv), scope_objects(hsv)
+    if feet is None or seen is None: return False
+    k, c, h = seen[3], view_side // 2, hsv.shape[0]
+    top, side = int((feet + 0.015 - 0.5) * h / k + c), max(3, int(0.022 * h / k))
+    below = seen[0][top:top + max(3, int(0.035 * h / k)), c-side:c+side+1]
+    return below.size > 0 and float((below > 0).mean()) > 0.12
 
 def scope_move(dx, dy):
     """Start a smooth glide by this many real screen pixels."""
@@ -1463,6 +1724,47 @@ def travel_step(hsv, knob, worlds, now):
     _hold_key("s")
     return "scope: looking for ticked world"
 
+def wall_world(hsv, sign, worlds):
+    """The world right in front of the range wall, told by its floor, or None. The Lucky Snipe button can cover
+    the name, and then the last name read is a world passed on the way."""
+    h, w = hsv.shape[:2]
+    floor = hsv[int(h*(sign+0.12)):int(h*(sign+0.21)):3, int(w*0.32):int(w*0.68):3]
+    order = list(WORLD_SHAPES)
+    first = order.index(hunt["world"]) if hunt["world"] else 0         # it can only be this one or a later one
+    best = (0.35, None)
+    for world in order[first:]:
+        look = floor_look(world)
+        if look is None or worlds and world not in worlds: continue
+        exact = matches_look(floor[..., 0], floor[..., 1], look).mean()
+        close = matches_look(floor[..., 0], floor[..., 1], (look[0], look[1], look[2], 255)).mean()    # stronger colour near the wall
+        part = float(exact + 0.7 * (close - exact))
+        if part > best[0] + (0.2 if best[1] else 0.0): best = (part, world)       # alike: the earlier one, that is what was read
+    return best[1]
+
+def settle_world(hsv, worlds):
+    """At the range wall: find out which world this is, and remember the best one. Range never shrinks."""
+    order, best = list(WORLD_SHAPES), aim.data["best"]
+    name = wall_world(hsv, hunt["sign"], worlds) if hunt["shown"] and hunt["sign"] is not None else None
+    if name is None and not worlds and best and order.index(best) > (order.index(hunt["world"]) if hunt["world"] else -1): name = best
+    if name and name != hunt["world"]: hunt.update(world=name, floor=None, targets=[], checked=[])
+    if not worlds and hunt["world"] and hunt["world"] != best and hunt["settled"] >= 3:
+        aim.data["best"] = hunt["world"]
+
+wall_gap = 0.075                                 # the floor in reach starts at least this far below the MAX RANGE sign
+edge = {"of": None, "at": 0.0}
+
+def wall_edge(hsv):
+    """How far down (0 to 1) the Alien Planet floor behind the range wall reaches, or 0 when none is seen.
+    The wall is red glass: the floor seen through it is a bit more pink (hue 147 instead of 142)."""
+    if edge["of"] is not hsv:
+        found = 0.0
+        if hunt["want"] == "Alien Planet":
+            first, last = (hunt["sign"] + 0.02, hunt["sign"] + 0.14) if hunt["sign"] is not None else (0.36, 0.66)
+            for i, (hue, sat, _) in enumerate(floor_rows(hsv, first, last)):
+                if 146 <= hue <= 152 and sat > 195: found = first + 0.01 * (i + 1)
+        edge.update(of=hsv, at=found)
+    return edge["at"]
+
 def feet_ok(hsv, x, feet):
     """True when something at x with its feet at this height (0 to 1) stands on the wanted floor."""
     look = floor_look(hunt["want"])
@@ -1472,11 +1774,12 @@ def feet_ok(hsv, x, feet):
         base = hunt["sign"] if hunt["travel"] == "top" else 0.0
         if not base + floor[2] < feet < base + floor[3]: return False
         if look is None: return True
+    elif hunt["travel"] == "top" and feet < max((hunt["sign"] or -1) + wall_gap, wall_edge(hsv) + 0.005): return False
     # Seen from the side the floors are slanted, so check the floor right beside the feet.
     for patch in floor_beside(hsv, x, feet):
         good = matches_look(patch[:, 0], patch[:, 1], look).mean()
         bad = max([matches_look(patch[:, 0], patch[:, 1], w).mean() for w in aim.data["wrong"].get(hunt["want"], [])], default=0.0)
-        if good > 0.4 and good > bad: return True
+        if good > 0.4 and good > bad + 0.1: return True
     return False
 
 def floor_beside(hsv, x, feet):
@@ -1488,8 +1791,10 @@ def floor_beside(hsv, x, feet):
 
 def floor_world(hsv, x, feet):
     """Name of the world whose floor is beside these feet, or None when it looks like none we know."""
-    best = (0.4, None)
-    for world in set(FLOOR_LOOKS) | set(aim.data["floors"]):
+    best, order = (0.4, None), list(WORLD_SHAPES)
+    for world in sorted(set(FLOOR_LOOKS) | set(aim.data["floors"]), key=order.index):
+        # Some floors far apart look the same, so only the world being hunted in and those beside it can be meant.
+        if hunt["want"] and abs(order.index(world) - order.index(hunt["want"])) > 2: continue
         for patch in floor_beside(hsv, x, feet):
             best = max(best, (float(matches_look(patch[:, 0], patch[:, 1], floor_look(world)).mean()), world), key=lambda b: b[0])
     return best[1]
@@ -1551,6 +1856,7 @@ def why_not(hsv):
         if hunt["travel"] == "top" and hunt["sign"] is None and hunt["last"] - hunt["since"] < 3: return "range sign not found"
         feet = find_feet(hsv, sure=True)
         if feet is None: return "wrong floor colour" if find_feet(hsv) else "feet not found"
+        if hunt["travel"] == "top" and feet < max((hunt["sign"] or -1) + wall_gap, wall_edge(hsv) + 0.005): return "behind the range wall"
         return None if feet_ok(hsv, hsv.shape[1] / 2, feet) else f"not on {hunt['want']} floor in reach"
     if hunt["floor"] is None: return "floor not found"
     if hunt["travel"] == "top" and hunt["sign"] is None: return "range sign not found"
@@ -1590,6 +1896,7 @@ def panel_lines(now):
     lines = [("head", f"Hunting in {hunt['want']}" if hunt["want"] else "Reading the world")]
     lines.append(panel_read["line"] if now - panel_read["at"] < 1.5 else ("dim", "Looking for animals"))
     if tries: lines.append(("dim", f"{sum(tries)} of last {len(tries)} shots hit"))
+    if looks_memory.count(): lines.append(("dim", f"Knows {looks_memory.count()} animal looks"))
     return lines
 
 def shot_floor(hsv):
@@ -1629,7 +1936,7 @@ def sky_end(hsv):
     h, w = hsv.shape[:2]
     small = cv2.resize(hsv, (480, h * 480 // w), interpolation=cv2.INTER_AREA)
     h = small.shape[0]
-    sides = np.r_[240-int(h*0.22):240-int(h*0.03), 240+int(h*0.03):240+int(h*0.22)]      # beside the crosshair line
+    sides = np.r_[240-int(h*0.35):240-int(h*0.25), 240+int(h*0.25):240+int(h*0.35)]      # beside the Lucky Snipe button
     rows = small[int(h*0.18):int(h*0.93)][:, sides]             # below the title
     blue = (rows[..., 0] >= 100) & (rows[..., 0] <= 113) & (rows[..., 1] > 150) & (rows[..., 2] > 170)
     found = np.flatnonzero(blue.mean(axis=1) > 0.35)
@@ -1655,6 +1962,24 @@ def level_out(hsv):
     scope_move(0.0, down * h)
     return True
 
+def retarget(now, h):
+    """On the way to an animal: follow it, or turn to one that looks more like a picked rarity."""
+    gx, gy, rank = hunt["goal"]
+    x, y = hunt["pos"]
+    left = to_check(now, h)
+    if left and left[0][3] == 0 and rank > 0: go_to(left[0])
+    else:
+        same = [a for a in left if abs(a[0] - gx) < 0.08 * h and abs(a[1] - gy) < 0.05 * h]
+        if not same: return
+        near = min(same, key=lambda a: abs(a[0] - gx) + abs(a[1] - gy))
+        hunt["goal"] = (near[0], near[1], rank)
+        if hunt["glide"]: hunt["glide"] = [near[0] - x, near[1] - y]
+
+def go_to(target):
+    x, y, hunt["feet"], rank = target
+    hunt.update(tries=0, fresh=True, goal=(x, y, rank))
+    scope_move(x - hunt["pos"][0], y - hunt["pos"][1])
+
 def scope_step(hsv, rarities, now, worlds=()):
     """One look through the scope. Returns (phase, fired)."""
     knob = scope_range(hsv)
@@ -1668,6 +1993,11 @@ def scope_step(hsv, rarities, now, worlds=()):
         if phase: return phase, False
     _hold_key(None)
     h = hsv.shape[0]
+    if hunt["travel"] == "top" and hunt["settled"] < 5:
+        hunt["settled"] += hunt["shown"] > 0
+        settle_world(hsv, worlds)
+    name = read_world(hsv) if hunt["settled"] < 5 and arrived else None     # the banner can still be up
+    if name and (not worlds or name in worlds): hunt["world"] = name
     hunt["want"] = (worlds[0] if len(worlds) == 1 else hunt["world"]) or hunt["want"]
     label = f"scope: checking {hunt['want'] or 'animals'}"
     if hunt["empty"] >= 6: label = f"scope: no {hunt['want']} floor in reach"
@@ -1691,7 +2021,7 @@ def scope_step(hsv, rarities, now, worlds=()):
             hunt.update(hold=hunt["hold"] or now, glide=None, wait=now + 0.03, seen=None, mode="visit", feet=0.0, tries=0)
             return f"locking on:{seen}", False
         if hunt["floor"] is None: update_floor(hsv, worlds)
-        why = why_not(hsv)
+        why = why_not(hsv) or (in_the_way(hsv) and "another animal is in the way") or None
         if why is None and now >= hunt["wait"]:
             if hunt["seen"] == seen:
                 hunt.update(seen=None, hold=0.0)
@@ -1701,6 +2031,7 @@ def scope_step(hsv, rarities, now, worlds=()):
                     hunt.update(shots=0, skip=now + 1.0, mode="look", targets=[], feet=None)
                 last_shot.update(at=now, world=hunt["want"], rarity=seen, floor=shot_floor(hsv))
                 hid_lclick()
+                looks_memory.learn(hsv, seen)
                 save_shot_picture(hsv, f"{time.strftime('%H:%M:%S')} {seen} want {hunt['want']} feet {find_feet(hsv)} sign {hunt['sign']}")
                 return f"shoot:{seen}", True
             hunt["seen"] = seen
@@ -1718,10 +2049,15 @@ def scope_step(hsv, rarities, now, worlds=()):
         if hunt["mode"] in ("visit", "follow") and hunt["glide"] is None and now >= hunt["came"] + 0.15 and hunt["tries"] < 9 and on_animal(hsv):
             if hunt["sign"] is not None and hunt["side"] is not None and why_not(hsv) is None:
                 aim.met(-hunt["side"], 0.5 - hunt["sign"])
+            looks_memory.learn(hsv, seen)
             mark_checked(now, 6.0, h)
-            hunt.update(mode="visit", tries=9, feet=None, targets=not_checked(hunt["targets"], now, h))
+            scan(hsv, now, rarities)
+            hunt.update(mode="visit", tries=9, feet=None, goal=None, targets=to_check(now, h))
     elif hunt["hold"] and now - hunt["hold"] > 1.5:
         hunt.update(hold=0.0, seen=None)
+    if ready and not hunt["hold"] and now - hunt["scanned"] > 0.12:
+        scan(hsv, now, rarities)                 # the whole view, also on the way to an animal
+        if hunt["mode"] == "visit" and hunt["goal"] and hunt["fresh"]: retarget(now, h)
     if hunt["glide"]:
         if glide_step(h): return label, False
         hunt["wait"] = now + 0.05
@@ -1774,8 +2110,12 @@ def scope_step(hsv, rarities, now, worlds=()):
         good = []
         for a, b, feet, wide, tall in moving_animals(hunt["still"], view, scale):
             if feet_ok(hsv, hsv.shape[1]/2 + a, 0.5 + feet/h):
-                good.append((x + a, y + b, (feet - b) / h))
-        fresh = not_checked(good, now, h)
+                good.append((x + a, y + b, (feet - b) / h, 1))
+        # What moved is an animal for sure, also when it is not told from the floor by its colours.
+        seen_now = [(a["x"], a["y"], a["tall"], a["rank"]) for a in scan(hsv, now, rarities)]
+        boxes = [a["box"] for a in hunt["animals"]]
+        good = seen_now + [g for g in good if not any(b[0] - 0.02*h < g[0] < b[2] + 0.02*h and b[1] - 0.02*h < g[1] < b[3] + 0.02*h for b in boxes)]
+        fresh = sorted(not_checked(good, now, h), key=lambda a: (a[3], np.hypot(a[0] - x, a[1] - y)))
         hunt["stale"] = hunt["stale"] + 1 if good and not fresh else 0
         if hunt["stale"] >= 2:                   # all of them checked, twice in a row: do not trust that
             fresh = good
@@ -1795,15 +2135,15 @@ def scope_step(hsv, rarities, now, worlds=()):
             hunt["feet"] = (feet - b) / h
             if abs(a) + abs(b) > 0.01*h: scope_move(a, b)
             return label, False
+        still = [a for a in scan(hsv, now, rarities) if a["box"][0] <= hunt["pos"][0] <= a["box"][2] and a["box"][1] <= hunt["pos"][1] <= a["box"][3]]
+        if still and hunt["tries"] < 3 and now - hunt["came"] < 0.35: return label, False      # the label comes a bit late
+        if still and hunt["tries"] >= 3: looks_memory.learn(hsv, NOTHING)
         hunt["tries"] = 9
-        if on_animal(hsv): mark_checked(now, 1.5, h)      # nothing to read here, come back later
+        if still or on_animal(hsv): mark_checked(now, 5.0 if still else 1.5, h)      # nothing to read here, come back later
     if hunt["mode"] == "visit":
-        if not hunt["targets"]:
-            hunt["mode"] = "point"
-        else:
-            x, y, hunt["feet"] = hunt["targets"].pop(0)
-            hunt.update(tries=0, fresh=True)
-            scope_move(x - hunt["pos"][0], y - hunt["pos"][1])
+        if hunt["animals"] and now - hunt["scanned"] < 0.3: hunt["targets"] = to_check(now, h)     # where they are now
+        if not hunt["targets"]: hunt.update(mode="point", goal=None)
+        else: go_to(hunt["targets"].pop(0))
     return label, False
 
 # ---------- reading the hatch ----------
@@ -1876,10 +2216,12 @@ def read_luck(hsv):
 
 SIZES = {"NORMAL": 1, "BIG": 2, "LARGE": 3, "HUGE": 5, "MASSIVE": 10, "GIGANTIC": 20, "COLOSSAL": 30}
 MUTATIONS = {"": 0, "SILVER": 1.5, "GOLD": 3, "RUBY": 5, "RAINBOW": 10}      # money: base x (size + mutation)
-SLOTS = (1, 1.5, 2.5, 4, 6, 10, 15, 25)          # what the 8 animals of a world earn, times the world's base
+# What the animals of a world earn, times the world's base. Worlds have 8 animals, Subzero 12.
+# shortcut: the last 4 go on in the same steps, correct them when a guide or a hatch shows the real money
+SLOTS = (1, 1.5, 2.5, 4, 6, 10, 15, 25, 40, 60, 100, 150)
 WORLD_MONEY = {"Snow": 11e3, "Swamp": 69e3, "Ocean": .44e6, "Deep Sea": 2.8e6, "Dino": 18e6, "Circus": .12e9,
                "Spooky": .74e9, "Volcano": 4.8e9, "Sakura": 30e9, "Robot City": .19e12, "Kingdom": 1.2e12,
-               "Myth": 8e12, "Alien Planet": 51e12}
+               "Myth": 8e12, "Alien Planet": 51e12, "Subzero": 330e12}
 ANIMALS = {    # weakest first, with rarity
     "Snow": "WALRUS Uncommon, SNOWMAN Rare, POLAR BEAR Rare, MAMMOTH Epic, SABERTOOTH Epic, WENDIGO Legendary, GLACIER BEAR Legendary, YETI Mythic",
     "Swamp": "TROLL Rare, ANACONDA Rare, CROCODILE Epic, PLAGUE DOCTOR Epic, WITCH Legendary, SWAMP THING Legendary, BASILISK Mythic, BONE CENTIPEDE Mythic",
@@ -1894,6 +2236,8 @@ ANIMALS = {    # weakest first, with rarity
     "Kingdom": "WAR BOAR Secret, FENRIR Ancient, UNICORN Ancient, WYVERN Divine, DRAGON Divine, CHICK EMPEROR Ethereal, DRAGON KNIGHT Ethereal, SHADOW DRAGON Cosmic",
     "Myth": "CENTAUR Ancient, GRIFFIN Ancient, MINOTAUR Divine, CERBERUS Divine, HYDRA Ethereal, PEGASUS Ethereal, THREEHEADED DRAGON Cosmic, THUNDER DRAGON Cosmic",
     "Alien Planet": "FLOAT BEAST Ancient, ALIEN HOUND Divine, HAMMER RAPTOR Divine, SIXARM APE Ethereal, NEBULA RAY Ethereal, ACID REX Cosmic, PLASMA DRAGON Cosmic, ANTENNA ELK Eternal",
+    "Subzero": "FROST BAT Divine, CRYSTAL SCORPION Divine, FROST WOLF Ethereal, GLACIER BEHEMOTH Ethereal, GLACIER RHINO Cosmic, FROST SABERTOOTH Cosmic, FROST STALLION Eternal, BLIZZARD DRAGON Eternal, "
+               "ICE SHARK Ascended, ICE WYRM Ascended, MAMMOTH TITAN Infinite, FROST HYDRA Infinite",
 }
 animal_list = [(name.rsplit(" ", 1)[0].replace(" ", ""), world, i, name.rsplit(" ", 1)[1])
                for world, names in ANIMALS.items() for i, name in enumerate(names.split(", "))]
@@ -1944,11 +2288,12 @@ def estimate(luck, world, rarity):
     past = aim.data["hatches"]
     sizes = chances(size_odds, luck, 0.15, 1.2, [(at, z) for at, z, _ in past], [(at, z, (SIZES[z] + MUTATIONS[m]) ** -0.5) for at, z, m in filmed])
     kinds = chances(mutation_odds, luck, 0.15, 3.0, [(at, m) for at, _, m in past], [(at, m, (SIZES[z] + MUTATIONS[m]) ** -0.5) for at, z, m in filmed])
-    slots = [i for _, place, i, rare in animal_list if place == world and rare == rarity]
-    return sizes, kinds, [WORLD_MONEY[world] * SLOTS[i] for i in slots]
+    worth = lambda place: [WORLD_MONEY[place] * SLOTS[i] for _, w, i, rare in animal_list if w == place and rare == rarity]
+    # A world without this rarity was read wrong: then it is the best one.
+    return sizes, kinds, worth(world) or worth(aim.data["best"])
 
 def money(n):
-    for unit, name in ((1e18, "Qi"), (1e15, "Qa"), (1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
+    for unit, name in ((1e24, "Sp"), (1e21, "Sx"), (1e18, "Qi"), (1e15, "Qa"), (1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
         if n >= unit:                            # three digits, cut off like the game does
             n = n / unit * (1 + 1e-9)
             digits = 2 if n < 10 else 1 if n < 100 else 0
@@ -2041,7 +2386,11 @@ def hand_look(hsv, now):
     if scope_active(hsv):
         hunt["world"] = read_world(hsv) or hunt["world"]
         hunt["want"] = cfg["worlds"][0] if len(cfg["worlds"]) == 1 else hunt["world"]
+        knob, sign = scope_range(hsv), find_sign(hsv)
+        hunt.update(sign=sign[1] if sign else None, travel="top" if knob is not None and knob <= 0.36 else "there", pos=[0.0, 0.0], goal=None)
+        scan(hsv, now, cfg["rarities"])
         seen = find_rarity(hsv, RARITY_SHAPES)
+        if seen and by_hand["rarity"] == seen and now - by_hand["at"] < 0.4 and on_animal(hsv): looks_memory.learn(hsv, seen)
         if seen: by_hand.update(rarity=seen, at=now, world=floor_world(hsv, hsv.shape[1]/2, find_feet(hsv) or 0.5) or hunt["world"])
         return [("text", aim_report(hsv))] + hatch["lines"]
     if hatching(hsv) or find_continue_prompt(hsv):
@@ -2091,10 +2440,13 @@ def farm_worker():
                 if roblox_showing(): shot, ox, oy = grab_frame()
                 if shot is not None:
                     lines = hand_look(cv2.cvtColor(shot, cv2.COLOR_BGR2HSV), time.time())
-                    with state_lock: state["panel"] = (time.time(), (ox, oy, shot.shape[1], shot.shape[0]), lines)
+                    place = (ox, oy, shot.shape[1], shot.shape[0])
+                    with state_lock:
+                        state["panel"] = (time.time(), place, lines)
+                        if hunt["scanned"] > time.time() - 0.2: state["scope"] = (time.time(), place)
                 elif find_roblox_hwnd():         # covered or no new frame: keep showing the last thing read
                     with state_lock: state["panel"] = (time.time(), *state["panel"][1:])
-            time.sleep(0.1 if hatch["world"] else 0.25); continue
+            time.sleep(0.1 if hatch["world"] or time.time() - state["scope"][0] < 1 else 0.25); continue
         focused = focus_roblox_window()
         with state_lock: state["focused"] = focused
         if not focused and not cfg.get("ignore_focus"):
@@ -2112,7 +2464,7 @@ def farm_worker():
         now = time.time()
         def click_at(xy, label):
             nonlocal last_click_t
-            if now - last_click_t < 0.35: return False
+            if now - last_click_t < 0.35 or on_menu_button(xy[0] + ox, xy[1] + oy): return False
             _hold_w(False)
             human_move((xy[0] + ox, xy[1] + oy))
             time.sleep(0.05)
@@ -2183,7 +2535,7 @@ def farm_worker():
             with state_lock:
                 state["farm_phase"] = phase
                 state["clicks"] += fired
-                if cfg["show_boxes"]: state["panel"] = (now, (ox, oy, w, h), (panel_lines(now) + hatch["lines"])[:10])
+                if cfg["show_boxes"]: state.update(panel=(now, (ox, oy, w, h), (panel_lines(now) + hatch["lines"])[:10]), scope=(now, (ox, oy, w, h)))
             if fired: last_click_t = caught_t = shot_t = now
             time.sleep(0.6 if fired else 0.005); continue
         if hatching(hsv) or now - shot_t < 4:        # the bars take a moment to slide in after a shot
@@ -2212,6 +2564,7 @@ def farm_worker():
         if need_equip and cfg["sub_paw"]:
             if not paw_t:
                 paw = find_paw_button(hsv)
+                view["paw"] = paw and (paw[0] + ox, paw[1] + oy)
                 if paw and click_at(paw, "opening pet menu"): paw_t, paw_tries = now, paw_tries + 1
                 time.sleep(0.15); continue
             if now - paw_t < 3:
@@ -2323,6 +2676,72 @@ class Panel(tk.Toplevel):
             state["panel_off"] = 0.0             # before it shows again, so no picture has it uncovered
             user32.SetWindowDisplayAffinity(self.hwnd, 0)
 
+class Boxes(tk.Toplevel):
+    """Boxes around the animals in the scope, and where the aim is going. Clicks go through it.
+
+    Captures and screen shares do not see it: the bot would take its own boxes for animals."""
+    paint = ("#3ddc84", "#ffffff", "#b9b9d6")     # looks picked, unknown, looks like another rarity
+    clear = "#010203"
+
+    def __init__(self, app):
+        super().__init__(app, bg=self.clear)
+        self.withdraw()
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self.attributes("-transparentcolor", self.clear)
+        self.canvas = tk.Canvas(self, bg=self.clear, highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.items = [(self.canvas.create_rectangle(0, 0, 0, 0, width=2, state="hidden"),
+                       self.canvas.create_text(0, 0, anchor="sw", font=(UI_FONT, 10, "bold"), state="hidden")) for _ in range(14)]
+        self.line = self.canvas.create_line(0, 0, 0, 0, fill="#ffd166", width=2, dash=(6, 4), state="hidden")
+        self.ring = self.canvas.create_oval(0, 0, 0, 0, outline="#ffd166", width=3, state="hidden")
+        self.shown, self.spot, self.hidden_ok = [], None, None
+        self.draw()
+
+    def draw(self):
+        at, place = state["scope"]
+        if not cfg["show_boxes"] or time.time() - at > 0.5 or self.hidden_ok is False:
+            if self.spot: self.withdraw(); self.spot, self.shown = None, []
+            self.after(150, self.draw); return
+        x, y, w, h = place
+        half = int(h * 0.42)
+        if place != self.spot:
+            self.geometry(f"{2*half}x{2*half}+{x + w//2 - half}+{y + h//2 - half}")
+            self.deiconify(); self.lift(); self.update_idletasks()
+            hwnd = int(self.wm_frame(), 16)
+            user32.SetWindowLongW(hwnd, -20, user32.GetWindowLongW(hwnd, -20) | 0x20 | 0x80000 | 0x08000000 | 0x80)
+            self.hidden_ok = bool(user32.SetWindowDisplayAffinity(hwnd, 0x11))      # old Windows cannot: then no boxes
+            self.spot = place
+        self.follow(time.time(), h)
+        self.after(33, self.draw)
+
+    def follow(self, now, h):
+        """Move the boxes with the aim every frame. A box slides to its new place and stays a moment when missed."""
+        fresh = [dict(a, seen=now) for a in list(hunt["animals"])] if now - hunt["scanned"] < 0.5 else []
+        for a in fresh:
+            old = next((o for o in self.shown if o.get("left", True) and abs(o["x"] - a["x"]) < 0.06*h and abs(o["y"] - a["y"]) < 0.06*h), None)
+            if old:
+                old["left"] = False
+                a["box"] = tuple(0.5 * p + 0.5 * q for p, q in zip(old["box"], a["box"]))
+        kept = [o for o in self.shown if o.get("left", True) and now - o["seen"] < 0.25]
+        self.shown = (sorted(fresh, key=lambda a: a["rank"]) + kept)[:len(self.items)]
+        half, (px, py) = h * 0.42, hunt["pos"]
+        put = self.canvas
+        for i, (box, text) in enumerate(self.items):
+            a = self.shown[i] if i < len(self.shown) else None
+            if a is None:
+                put.itemconfigure(box, state="hidden"); put.itemconfigure(text, state="hidden"); continue
+            x0, y0, x1, y1 = a["box"][0] - px + half, a["box"][1] - py + half, a["box"][2] - px + half, a["box"][3] - py + half
+            put.coords(box, x0, y0, x1, y1); put.coords(text, x0, y0 - 2)
+            put.itemconfigure(box, state="normal", outline=self.paint[a["rank"]], width=3 if a["rank"] == 0 else 2)
+            put.itemconfigure(text, state="normal", fill=self.paint[a["rank"]], text=f"{a['name']} {a['sure']:.0%}" if a["name"] and a["sure"] > 0.3 else "?")
+        goal = hunt["goal"]
+        state_ = "normal" if goal else "hidden"
+        if goal:
+            gx, gy = goal[0] - px + half, goal[1] - py + half
+            put.coords(self.line, half, half, gx, gy); put.coords(self.ring, gx - 9, gy - 9, gx + 9, gy + 9)
+        put.itemconfigure(self.line, state=state_); put.itemconfigure(self.ring, state=state_)
+
 class App(ctk.CTk):
     pages = (("Farm", "\uE768"), ("2x Circle", "\uE815"), ("Keys", "\uE765"))
     steps = (("sub_walk", "Walk to orange strip"), ("sub_shoot", "Shoot rarities in scope"),
@@ -2377,6 +2796,7 @@ class App(ctk.CTk):
         self.hidden = False
         self.show("Farm")
         self.overlay = Panel(self)
+        self.boxes = Boxes(self)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.drawn = {}
         self.after(120, self.tick)
