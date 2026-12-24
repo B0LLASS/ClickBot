@@ -71,7 +71,7 @@ def _bez(p0, p1, p2, p3, t):
     return (u*u*u*p0[0] + 3*u*u*t*p1[0] + 3*u*t*t*p2[0] + t*t*t*p3[0],
             u*u*u*p0[1] + 3*u*u*t*p1[1] + 3*u*t*t*p2[1] + t*t*t*p3[1])
 
-view = {"at": (0, 0), "tall": 0, "wide": 0, "paw": None}      # where the Roblox picture is on the screen
+view = {"at": (0, 0), "tall": 0, "wide": 0}      # where the Roblox picture is on the screen
 # Buttons to stay off: left, top, right, bottom in view heights. Below zero counts from the right side of the view.
 KEEP_OUT = ((0.0, 0.36, 0.14, 0.69),             # Shop and Index
             (0.0, 0.0, 0.42, 0.06),              # Roblox top bar
@@ -86,10 +86,10 @@ def menu_buttons():
         yield side + a * tall, top + b * tall, side + c * tall, top + d * tall
 
 def on_menu_button(x, y):
-    """The zone this screen point is in, or None. Never clicked, never crossed."""
+    """The zone this screen point is in, or None. The mouse goes around it.
+
+    Only for the way there: menus open on top of these buttons, so what was recognized may be clicked anywhere."""
     if not view["tall"]: return None
-    paw = view["paw"]                            # it sits right under Xmas Pass, and where it was seen counts more
-    if paw and max(abs(x - paw[0]), abs(y - paw[1])) < 0.045 * view["tall"]: return None
     return next((z for z in menu_buttons() if z[0] <= x < z[2] and z[1] <= y < z[3]), None)
 
 def beside_buttons(x, y):
@@ -102,7 +102,6 @@ def beside_buttons(x, y):
     return min(out, key=lambda p: abs(p[0] - x) + abs(p[1] - y))
 
 def human_move(target, duration=None):
-    target = beside_buttons(*target)
     start = cursor()
     dx = target[0] - start[0]; dy = target[1] - start[1]
     dist = (dx*dx + dy*dy) ** 0.5
@@ -307,14 +306,20 @@ def _largest_blob(mask, min_area=400):
     x, y, bw, bh = cv2.boundingRect(best)
     return (x + bw//2, y + bh//2, bw, bh, best_a)
 
-def find_equip_best(hsv):
+def button_side(hsv):
+    """The view width to size buttons by. Buttons grow with the height, so extra width on ultrawide screens does not count."""
+    h, w = hsv.shape[:2]
+    return min(w, h * 1.9)
+
+def equip_box(hsv):
     # A green pill with white text and a dark frame. The grass floor has neither.
     h, w = hsv.shape[:2]
+    side = button_side(hsv)
     green = cv2.inRange(hsv, *EQUIP_GREEN)
     cnts, _ = cv2.findContours(green, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     for c in cnts:
         x, y, bw, bh = cv2.boundingRect(c)
-        if not (w*0.08 < bw < w*0.45 and 3 < bw/bh < 9): continue
+        if not (side*0.08 < bw < side*0.45 and 3 < bw/bh < 9): continue
         if cv2.contourArea(c) < 0.85 * bw * bh: continue
         inner = hsv[y:y+bh, x:x+bw]
         text = ((inner[..., 1] < 40) & (inner[..., 2] > 220)).mean()
@@ -322,17 +327,22 @@ def find_equip_best(hsv):
         rim = np.concatenate([hsv[max(0, y-g):y, x:x+bw].reshape(-1, 3),
                               hsv[y+bh:y+bh+g, x:x+bw].reshape(-1, 3)])
         if 0.06 < text < 0.4 and len(rim) and (rim[:, 2] < 90).mean() > 0.6:
-            return (x + bw//2, y + bh//2)
+            return x, y, bw, bh
     return None
+
+def find_equip_best(hsv):
+    box = equip_box(hsv)
+    return box and (box[0] + box[2]//2, box[1] + box[3]//2)
 
 def find_sell_all(hsv):
     """("all" or "sure", place) of the button in the Sell Animals window, or None. Only by its words."""
     h, w = hsv.shape[:2]
+    side = button_side(hsv)
     for name, word, low, high in (("sure", "SURE", 13, 32), ("all", "SELLALL", 36, 66)):
         pill = cv2.inRange(hsv, np.array([low, 110, 150]), np.array([high, 255, 255]))
         for c in cv2.findContours(pill, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
             x, y, bw, bh = cv2.boundingRect(c)
-            if not (w*0.05 < bw < w*0.4 and 2.5 < bw/bh < 7 and cv2.contourArea(c) > 0.6 * bw * bh): continue
+            if not (side*0.05 < bw < side*0.4 and 2.5 < bw/bh < 7 and cv2.contourArea(c) > 0.6 * bw * bh): continue
             text = "".join(p[0] for p in read_text(hsv, (x/w, y/h, (x+bw)/w, (y+bh)/h), (0.2 * bh/h, 0.75 * bh/h), GLYPHS[:26]))
             if alike(text[:len(word)], word) > 0.7: return name, (x + bw//2, y + bh//2)
     return None
@@ -374,17 +384,17 @@ def find_sell_sign(hsv):
     return best
 
 def find_menu_close(hsv):
-    # Red ">" tab on the left edge of the pet menu. SELL buttons are further right.
-    h, w = hsv.shape[:2]
-    x0, y0 = int(w*0.63), int(h*0.42)
-    roi = hsv[y0:int(h*0.58), x0:int(w*0.72)]
+    """Red ">" tab on the left edge of the pet menu. Measured from Equip Best, so any screen shape and size works."""
+    box = equip_box(hsv)
+    if box is None: return None
+    x, y, wide, tall = box
+    x0, x1, y0, y1 = [max(0, int(v)) for v in (x - 0.25*wide, x + 0.02*wide, y + tall/2 - wide, y + tall/2 - 0.5*wide)]
+    roi = hsv[y0:y1, x0:x1]
     red = ((roi[..., 0] <= 8) | (roi[..., 0] >= 172)) & (roi[..., 1] > 130) & (roi[..., 2] > 150)
-    cnts, _ = cv2.findContours(red.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    for c in cnts:
+    for c in cv2.findContours(red.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
         x, y, bw, bh = cv2.boundingRect(c)
-        if not (w*0.025 < bw < w*0.06 and 0.7 < bw/bh < 1.4): continue
-        if cv2.contourArea(c) > 0.75 * bw * bh:
-            return (x0 + x + bw//2, y0 + y + bh//2)
+        if 0.1*wide < bw < 0.22*wide and 0.7 < bw/bh < 1.4 and cv2.contourArea(c) > 0.75 * bw * bh:
+            return x0 + x + bw//2, y0 + y + bh//2
     return None
 
 def _word(name):
@@ -417,14 +427,14 @@ def reads(hsv, name, cx, cy, bw, bh, angle):
 
 def find_red_button(hsv, name, wide):
     """A red button with this exact word on it: other red buttons look alike."""
-    h, w = hsv.shape[:2]
+    side = button_side(hsv)
     red = ((hsv[..., 0] <= 8) | (hsv[..., 0] >= 172)) & (hsv[..., 1] > 120) & (hsv[..., 2] > 150)
     cnts, _ = cv2.findContours(red.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     for c in cnts:
         (cx, cy), (a, b), angle = cv2.minAreaRect(c)
         if a < b: a, b, angle = b, a, angle - 90
         if angle < -45: angle += 180
-        if not (w*0.05 < a < w*wide and 2*b < a < 4.5*b and abs(angle) < 30): continue
+        if not (side*0.05 < a < side*wide and 2*b < a < 4.5*b and abs(angle) < 30): continue
         if cv2.contourArea(cv2.convexHull(c)) < 0.85 * a * b: continue
         if reads(hsv, name, cx, cy, a, b, angle)[0] > 0.6: return int(cx), int(cy)
     return None
@@ -437,10 +447,10 @@ def find_leave_button(hsv):
 
 def find_yes_button(hsv):
     """The green YES tile. Its text splits the green into a strip above and one below."""
-    h, w = hsv.shape[:2]
+    side = button_side(hsv)
     green = cv2.inRange(hsv, np.array([40, 120, 130]), np.array([65, 255, 255]))
     n, _, stats, _ = cv2.connectedComponentsWithStats(green)
-    strips = [st[:4] for st in stats[1:] if w*0.015 < st[2] < w*0.12 and st[3] < st[2] and st[4] > 100]
+    strips = [st[:4] for st in stats[1:] if side*0.015 < st[2] < side*0.12 and st[3] < st[2] and st[4] > 100]
     best, best_score = None, 0.6
     for x, y, bw, bh in strips:
         for x2, y2, bw2, bh2 in strips:
@@ -456,7 +466,7 @@ def find_yes_button(hsv):
     return best
 
 def find_paw_button(hsv):
-    h, w = hsv.shape[:2]
+    side = button_side(hsv)
     orange = cv2.inRange(hsv, *PAW_ORANGE)
     blue   = cv2.inRange(hsv, *PAW_BLUE)
     # paw = small orange square containing blue paw-shape inside
@@ -464,7 +474,7 @@ def find_paw_button(hsv):
     best, best_a = None, 0
     for c in cnts:
         a = cv2.contourArea(c)
-        if not 1500 < a * (1920 / w) ** 2 < 20000: continue
+        if not 1500 < a * (1920 / side) ** 2 < 20000: continue
         x, y, bw, bh = cv2.boundingRect(c)
         if bh == 0 or bw == 0: continue
         if not (0.6 < bw/bh < 1.6): continue        # roughly square
@@ -2496,7 +2506,7 @@ def farm_worker():
         now = time.time()
         def click_at(xy, label):
             nonlocal last_click_t
-            if now - last_click_t < 0.35 or on_menu_button(xy[0] + ox, xy[1] + oy): return False
+            if now - last_click_t < 0.35: return False
             _hold_w(False)
             human_move((xy[0] + ox, xy[1] + oy))
             time.sleep(0.05)
@@ -2596,7 +2606,6 @@ def farm_worker():
         if need_equip and cfg["sub_paw"]:
             if not paw_t:
                 paw = find_paw_button(hsv)
-                view["paw"] = paw and (paw[0] + ox, paw[1] + oy)
                 if paw and click_at(paw, "opening pet menu"): paw_t, paw_tries = now, paw_tries + 1
                 time.sleep(0.15); continue
             if now - paw_t < 3:
