@@ -71,16 +71,17 @@ def _bez(p0, p1, p2, p3, t):
     return (u*u*u*p0[0] + 3*u*u*t*p1[0] + 3*u*t*t*p2[0] + t*t*t*p3[0],
             u*u*u*p0[1] + 3*u*u*t*p1[1] + 3*u*t*t*p2[1] + t*t*t*p3[1])
 
-view = {"at": (0, 0), "tall": 0, "wide": 0}      # where the Roblox picture is on the screen
+view = {"at": (0, 0), "tall": 0, "wide": 0, "dots": 1.0}      # where the Roblox picture is on the screen
 # Buttons to stay off: left, top, right, bottom in view heights. Below zero counts from the right side of the view.
 KEEP_OUT = ((0.0, 0.36, 0.14, 0.69),             # Shop and Index
-            (0.0, 0.0, 0.42, 0.06),              # Roblox top bar
             (-0.265, 0.40, 0.0, 0.489),          # Xmas Pass. The paw starts right below it, at 0.499
             (-0.30, 0.80, 0.0, 0.96))            # x2 Range
+TOP_BAR = (440, 64)                              # Roblox's own buttons: the same pixels on any screen, times Windows scaling
 
 def menu_buttons():
     """The zones to stay off in screen points."""
     (left, top), tall, wide = view["at"], view["tall"], view["wide"]
+    yield left, top, left + TOP_BAR[0] * view["dots"], top + TOP_BAR[1] * view["dots"]
     for a, b, c, d in KEEP_OUT:
         side = left + wide if a < 0 else left
         yield side + a * tall, top + b * tall, side + c * tall, top + d * tall
@@ -101,6 +102,19 @@ def beside_buttons(x, y):
     out = [p for p in out if left <= p[0] < left + view["wide"] and top <= p[1] < top + view["tall"]]
     return min(out, key=lambda p: abs(p[0] - x) + abs(p[1] - y))
 
+def on_top_bar(x, y):
+    """Nothing of the game is ever on top of Roblox's own buttons, so a find there is always wrong."""
+    a, b, c, d = next(menu_buttons())
+    return a <= x < c and b <= y < d
+
+def keep_middle():
+    """The scope locks the mouse in the middle. If it is loose instead, put it back. True when it had to."""
+    if not view["tall"]: return False
+    x, y = view["at"][0] + view["wide"] // 2, view["at"][1] + view["tall"] // 2
+    if max(abs(a - b) for a, b in zip(cursor(), (x, y))) < 0.2 * view["tall"]: return False
+    user32.SetCursorPos(x, y)
+    return True
+
 def human_move(target, duration=None):
     start = cursor()
     dx = target[0] - start[0]; dy = target[1] - start[1]
@@ -114,16 +128,13 @@ def human_move(target, duration=None):
     c1 = (start[0] + dx*0.33 + perp[0]*off1, start[1] + dy*0.33 + perp[1]*off1)
     c2 = (start[0] + dx*0.66 + perp[0]*off2, start[1] + dy*0.66 + perp[1]*off2)
     steps = max(18, int(duration * 180))
-    cx, cy = start
     for i in range(1, steps + 1):
         t = i / steps
         t = t * t * (3 - 2 * t)
         bx, by = _bez(start, c1, c2, target, t)
         bx, by = beside_buttons(bx + random.uniform(-0.4, 0.4), by + random.uniform(-0.4, 0.4))
-        hid_move(int(bx) - cx, int(by) - cy)
-        cx, cy = int(bx), int(by)
+        user32.SetCursorPos(int(bx), int(by))    # exact: relative steps overshoot with other pointer settings
         time.sleep(duration / steps)
-    # Pointer speed and acceleration differ per PC, so the steps above can stop short.
     user32.SetCursorPos(int(target[0]), int(target[1]))
     hid_move(1, 0); hid_move(-1, 0)              # Roblox only notices real movement
 
@@ -976,7 +987,7 @@ def grab_window():
     l, t = origin.x, origin.y
     r, b = l + rect.right, t + rect.bottom
     if rect.right < 400 or rect.bottom < 300: return None, 0, 0
-    view.update(at=(l, t), tall=rect.bottom, wide=rect.right)
+    view.update(at=(l, t), tall=rect.bottom, wide=rect.right, dots=user32.GetDpiForWindow(hwnd) / 96)
     with _cam_lock:
         if _cam is None:
             try:
@@ -2005,6 +2016,7 @@ def scope_step(hsv, rarities, now, worlds=()):
         phase = travel_step(hsv, knob, worlds, now)
         if phase: return phase, False
     _hold_key(None)
+    if keep_middle(): return "scope: mouse back to the middle", False
     h = hsv.shape[0]
     if hunt["travel"] == "top" and hunt["settled"] < 5:
         hunt["settled"] += hunt["shown"] > 0
@@ -2506,7 +2518,7 @@ def farm_worker():
         now = time.time()
         def click_at(xy, label):
             nonlocal last_click_t
-            if now - last_click_t < 0.35: return False
+            if now - last_click_t < 0.35 or on_top_bar(xy[0] + ox, xy[1] + oy): return False
             _hold_w(False)
             human_move((xy[0] + ox, xy[1] + oy))
             time.sleep(0.05)
