@@ -1318,10 +1318,13 @@ class AimMemory:
     """What was learned about aiming: mouse sensitivity, and where animals were met."""
     def __init__(self, path):
         self.path, self.data = path, {"gain": None, "met": [], "floors": {}, "wrong": {},
-                                     "shots": {}, "auto": [], "hatches": [], "score": [], "best": None, "looks": {}}
+                                     "shots": {}, "auto": [], "hatches": [], "score": [], "best": None, "looks": {}, "worth": {}, "sized": False}
         try:
             with open(path, encoding="utf-8") as f: self.data.update(json.load(f))
         except Exception: pass
+        if not self.data["sized"]:
+            # Older versions saved "normal" when the size had not shown up yet. Forget those sizes, keep the types.
+            self.data.update(sized=True, score=[], hatches=[[at, None if z == "NORMAL" else z, m] for at, z, m in self.data["hatches"]])
 
     def moved(self, seen, sent):
         """Compare how far the sign moved with how far the mouse was sent. Returns the better gain."""
@@ -2246,16 +2249,40 @@ spoken = {name.rsplit(" ", 1)[0].replace(" ", ""): name.rsplit(" ", 1)[0].title(
 
 def alike(a, b): return difflib.SequenceMatcher(None, a, b).ratio()
 
+def base_of(animal):
+    """What this animal earns a second at normal size without a type."""
+    seen = aim.data["worth"].get(animal)
+    return seen or next(WORLD_MONEY[world] * SLOTS[i] for name, world, i, _ in animal_list if name == animal)
+
+def read_money(hsv):
+    """What the reveal's money text can mean, as a list of amounts. The small letters after Q and S are not read."""
+    text = read_text(hsv, (0.3, 0.66, 0.7, 0.80), (0.02, 0.07))
+    start = next((i for i, p in enumerate(text) if p[0] == "$"), None)
+    if start is None: return []
+    digits, point = "", None
+    for i in range(start + 1, len(text)):
+        letter, _, x, _, tall = text[i]
+        if not letter.isdigit():
+            units = {"K": [1e3], "M": [1e6], "B": [1e9], "T": [1e12], "Q": [1e15, 1e18], "S": [1e21, 1e24]}.get(letter, [])
+            return [int(digits) / 10 ** (len(digits) - point if point else 0) * u for u in units] if digits else []
+        if digits and x - text[i-1][2] > 0.93 * tall: point = len(digits)      # the wider gap has the dot in it
+        digits += letter
+    return []
+
 def read_hatch(hsv):
     """(size, mutation, animal, world) from the reveal screen. Each is None when not readable."""
     letters = GLYPHS[:26]
     word = "".join(p[0] for p in read_text(hsv, (0.2, 0.78, 0.8, 0.935), (0.03, 0.09), letters))
-    size = max(SIZES, key=lambda s: alike(word, s)) if word else "NORMAL"
+    size = max(SIZES, key=lambda s: alike(word, s)) if word else None
     if word and alike(word, size) < 0.7: size = None
     name = "".join(p[0] for p in read_text(hsv, (0.05, 0.08, 0.95, 0.262), (0.035, 0.09), letters))
     if len(name) < 3: return size, None, None, None
     best = max(((alike(name, m + a), m, a, world) for a, world, *_ in animal_list for m in MUTATIONS))
     if best[0] < 0.8: return size, None, None, None
+    if size is None:
+        # Normal ones have no word, but neither do big ones until it pops up a second later. The money tells.
+        for amount in read_money(hsv):
+            size = size or next((s for s in SIZES if abs(amount / (base_of(best[2]) * (SIZES[s] + MUTATIONS[best[1]])) - 1) < 0.015), None)
     return size, best[1], best[2], best[3]
 
 # Chance of at least this size, and of each mutation, without luck. Both grow with a power of the luck,
@@ -2286,9 +2313,9 @@ def chances(odds, luck, power, spread, own, others):
 def estimate(luck, world, rarity):
     """(size chances, mutation chances, what each animal it could be earns at size 1)."""
     past = aim.data["hatches"]
-    sizes = chances(size_odds, luck, 0.15, 1.2, [(at, z) for at, z, _ in past], [(at, z, (SIZES[z] + MUTATIONS[m]) ** -0.5) for at, z, m in filmed])
+    sizes = chances(size_odds, luck, 0.15, 1.2, [(at, z) for at, z, _ in past if z], [(at, z, (SIZES[z] + MUTATIONS[m]) ** -0.5) for at, z, m in filmed])
     kinds = chances(mutation_odds, luck, 0.15, 3.0, [(at, m) for at, _, m in past], [(at, m, (SIZES[z] + MUTATIONS[m]) ** -0.5) for at, z, m in filmed])
-    worth = lambda place: [WORLD_MONEY[place] * SLOTS[i] for _, w, i, rare in animal_list if w == place and rare == rarity]
+    worth = lambda place: [base_of(name) for name, w, _, rare in animal_list if w == place and rare == rarity]
     # A world without this rarity was read wrong: then it is the best one.
     return sizes, kinds, worth(world) or worth(aim.data["best"])
 
@@ -2336,15 +2363,19 @@ def hatch_step(hsv, now):
         read = (SIZES.get(size, 0), size, kind, animal, world)
         # Read twice the same. The game counts the size up, so a bigger one replaces what was learned a moment ago.
         old = hatch["taught"]
-        if size and hatch["names"][-1:] == [read] and read != old and (not old or read[0] >= old[0]): hatch_teach(*read[1:])
+        if size and hatch["names"][-1:] == [read] and (not old or read[0] >= old[0]):
+            if world == "Subzero":               # new world, its money is partly worked out: take what the game shows
+                real = [m / (SIZES[size] + MUTATIONS[kind]) for m in read_money(hsv)]
+                real = [m for m in real if 0.02 < abs(m / base_of(animal) - 1) and 0.3 < m / base_of(animal) < 3.3]
+                if real: aim.data["worth"][animal] = real[0]; old = None
+            if read != old: hatch_teach(*read[1:])
         hatch["names"].append(read)
 
 def hatch_teach(size, kind, animal, world):
     """Learn the odds from this hatch, and show on the panel what that changed."""
     if hatch["taught"] and hatch["luck"] > 1: aim.data["hatches"].pop(); aim.data["score"].pop()
     hatch["taught"] = (SIZES[size], size, kind, animal, world)
-    slot = next(i for a, w, i, _ in animal_list if a == animal and w == world)
-    worth = WORLD_MONEY[world] * SLOTS[slot] * (SIZES[size] + MUTATIONS[kind])
+    worth = base_of(animal) * (SIZES[size] + MUTATIONS[kind])
     full = " ".join(x.capitalize() for x in (kind, "" if size == "NORMAL" else size) if x)
     hatch["lines"] = hatch["lines"][:1] + [("good", f"Got {full} {spoken[animal]}".replace("  ", " ")), ("text", f"{money(worth)}/s")]
     if hatch["luck"] <= 1: return
@@ -2359,7 +2390,8 @@ def hatch_teach(size, kind, animal, world):
                        ("dim", f"Size in my top 3: {sum(hit for hit, _ in aim.data['score'])} of last {len(aim.data['score'])}")]
 
 def hatch_ready(prompt_since, now):
-    return bool(hatch["names"]) or now - prompt_since > 1.2
+    """The name shows first, the size and money about a second later. Wait for them, but not forever."""
+    return bool(hatch["taught"]) or now - prompt_since > 3.0
 
 def hatch_done():
     """Learn from what came out: the odds, and whether the shot was in the right world."""
@@ -2600,25 +2632,174 @@ def farm_worker():
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
-# Dark navy and purple
-BG        = "#0d0d1a"
-SIDE      = "#121225"
-CARD      = "#17172c"
-PILL      = "#24243f"
-EDGE      = "#2a2a4a"
+# Glass: these colours are laid over the tinted see-through window, so black is clear glass.
+BG        = "#000000"
+CARD      = "#191926"
+PILL      = "#34344c"
+EDGE      = "#3d3d57"
 ACCENT    = "#7c5cff"
-HOVER     = "#6a49f2"
-STOP      = "#d9485f"
+STOP      = "#e0455f"
 ON_GREEN  = "#3ddc84"
 WARN      = "#ffb454"
 DANGER    = "#ff6b81"
-MUTED     = "#9a9abd"
-TEXT      = "#f3f2ff"
+MUTED     = "#adadcb"
+TEXT      = "#f7f6ff"
+CROC      = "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"
 UI_FONT   = "Segoe UI"
 ICON_FONT = "Segoe MDL2 Assets"
 
 def F(size, weight="normal"):
     return (UI_FONT, size, weight) if weight != "normal" else (UI_FONT, size)
+
+def make_glass(hwnd, tint=0xEA1C1012):
+    """Let the game shine through a window and round its corners. Tint is opacity, blue, green, red, None for corners only."""
+    class Accent(ctypes.Structure): _fields_ = [("state", ctypes.c_int), ("flags", ctypes.c_int), ("color", ctypes.c_uint), ("anim", ctypes.c_int)]
+    class Data(ctypes.Structure): _fields_ = [("kind", ctypes.c_int), ("data", ctypes.c_void_p), ("size", ctypes.c_size_t)]
+    frosted = False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+            frosted = bool(winreg.QueryValueEx(k, "EnableTransparency")[0])
+    except OSError: pass
+    # With Windows' own transparency effects off the blurred kind turns solid, the plain see-through kind still works.
+    accent = Accent(4 if frosted else 2, 2, tint or 0, 0)
+    try:
+        if tint is not None: user32.SetWindowCompositionAttribute(ctypes.c_void_p(hwnd), ctypes.byref(Data(19, ctypes.cast(ctypes.byref(accent), ctypes.c_void_p), ctypes.sizeof(accent))))
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), 33, ctypes.byref(ctypes.c_int(2)), 4)
+    except (AttributeError, OSError): pass       # older Windows: a plain black window
+
+def backing(widget):
+    """The colour a widget is seen on."""
+    while isinstance(widget, ctk.CTkFrame) and widget.cget("fg_color") == "transparent": widget = widget.master
+    return widget.cget("fg_color") if isinstance(widget, (ctk.CTkFrame, ctk.CTk)) else BG
+
+def rgb(color):
+    return np.array([int(color[i:i+2], 16) for i in (1, 3, 5)], np.float32)
+
+def bubble_png(w, h, box, radius, color, strength, light=0.0, ring=None):
+    """A glossy glass pill as PNG bytes: lit from above, bright rim, soft glow at the bottom."""
+    x0, y0, x1, y1 = box
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32) + 0.5
+    radius = min(radius, (x1 - x0) / 2, (y1 - y0) / 2)
+    dx = np.abs(x - (x0 + x1) / 2) - (x1 - x0) / 2 + radius
+    dy = np.abs(y - (y0 + y1) / 2) - (y1 - y0) / 2 + radius
+    far = np.hypot(np.maximum(dx, 0), np.maximum(dy, 0)) + np.minimum(np.maximum(dx, dy), 0) - radius      # below zero is inside
+    down = np.clip((y - y0) / (y1 - y0), 0, 1)
+    shine = np.where(down < 0.48, 0.34 - 0.36 * down, 0.0) * np.clip(-(far + 1.5) / 1.5, 0, 1)
+    shine = shine + 0.13 * np.clip((down - 0.62) / 0.38, 0, 1) + light
+    rim = np.clip(1 - np.abs(far + 1.0), 0, 1) * (0.62 - 0.42 * down)
+    if ring: shine = shine + ring[3] * np.exp(-((np.hypot(x - ring[0], y - ring[1]) - ring[2]) / 7) ** 2)
+    white = np.clip(np.maximum(shine, rim), 0, 0.85)[..., None]
+    body = rgb(color) * (1.08 - 0.30 * down)[..., None]
+    paint = np.clip(body * (1 - white) + 255 * white, 0, 255)
+    cover = np.clip(0.5 - far, 0, 1) * np.clip(np.maximum(strength, white[..., 0] * min(1, strength * 4)), 0, 1)
+    return cv2.imencode(".png", np.dstack([paint[..., ::-1], cover * 255]).astype(np.uint8))[1].tobytes()
+
+class Bubble(tk.Canvas):
+    """Glossy glass button. It squishes under the click and springs back."""
+    spring = (0.95, 0.975, 1.02, 1.035, 1.01, 0.99, 1.0)
+
+    def __init__(self, parent, text="", command=None, fg_color=PILL, icon="", width=84, height=30, font=("Segoe UI", 12, "bold"),
+                 corner_radius=99, anchor="center", clear=False, text_color=TEXT):
+        self.scale = ctk.ScalingTracker.get_widget_scaling(parent)
+        super().__init__(parent, width=round(width * self.scale), height=round(height * self.scale), bg=backing(parent), highlightthickness=0, bd=0,
+                         cursor="hand2", takefocus=0)
+        self.text, self.command, self.color, self.icon, self.anchor = text, command, fg_color, icon, anchor
+        self.radius, self.clear, self.text_color = corner_radius * self.scale, clear, text_color
+        self.font = (font[0], -round(font[1] * self.scale), *font[2:])
+        self.icon_font = (ICON_FONT, -round((font[1] + 1) * self.scale))
+        self.size, self.over, self.down, self.wave, self.play, self.pic, self.last = 1.0, False, False, None, None, None, None
+        self.skin = self.create_image(0, 0, anchor="nw")
+        self.mark, self.word = self.create_text(0, 0, text=icon, font=self.icon_font), self.create_text(0, 0, font=self.font)
+        self.bind("<Configure>", lambda e: self.paint())
+        self.bind("<Enter>", lambda e: self._hover(True)); self.bind("<Leave>", lambda e: self._hover(False))
+        self.bind("<Button-1>", self._press); self.bind("<ButtonRelease-1>", self._release)
+
+    def configure(self, **new):
+        if "text" in new: self.text = new.pop("text")
+        if "fg_color" in new: self.color = new.pop("fg_color")
+        if "clear" in new: self.clear = new.pop("clear")
+        if new: super().configure(**new)
+        self.paint()
+
+    def paint(self):
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 8 or h < 8: return
+        inset = 1 + 0.035 * min(w, 260) / 2, 1 + 0.04 * h / 2                 # room to grow past its own size
+        grow = 1.0 - self.size
+        box = inset[0] + grow * min(w, 260) / 2, inset[1] + grow * h / 2
+        strength = (0.0 if self.clear and not self.over else 0.16 if self.clear else 0.92)
+        look = (w, h, box, self.color, strength, self.over, self.wave)
+        if look != self.last:
+            self.last = look
+            self.pic = tk.PhotoImage(master=self, data=bubble_png(w, h, (box[0], box[1], w - box[0], h - box[1]), self.radius,
+                                                                  "#ffffff" if self.clear else self.color, strength, 0.08 if self.over else 0.0, self.wave))
+            self.itemconfigure(self.skin, image=self.pic)
+        middle, pad = h / 2 + (0.6 if self.size < 1 else 0), 14 * self.scale
+        self.itemconfigure(self.word, text=self.text, fill=self.text_color)
+        self.itemconfigure(self.mark, fill=self.text_color)
+        if self.icon and self.text:
+            self.coords(self.mark, pad + 7 * self.scale, middle); self.itemconfigure(self.word, anchor="w"); self.coords(self.word, pad + 26 * self.scale, middle)
+        elif self.icon: self.coords(self.mark, w / 2, middle)
+        elif self.anchor == "w": self.itemconfigure(self.word, anchor="w"); self.coords(self.word, pad, middle)
+        else: self.coords(self.word, w / 2, middle)
+
+    def _hover(self, over):
+        self.over = over
+        if not self.play: self.paint()
+
+    def _press(self, event):
+        self.down, self.size = True, 0.93
+        if self.play: self.after_cancel(self.play); self.play = None
+        self.wave = (event.x, event.y, 4.0, 0.35)
+        self.paint()
+
+    def _release(self, event):
+        if not self.down: return
+        self.down = False
+        inside = 0 <= event.x < self.winfo_width() and 0 <= event.y < self.winfo_height()
+        self._bounce(0, event.x, event.y)
+        if inside and self.command: self.after(20, self.command)
+
+    def _bounce(self, step, x, y):
+        if step >= len(self.spring): self.wave, self.play, self.size = None, None, 1.0; self.paint(); return
+        self.size = self.spring[step]
+        part = (step + 1) / len(self.spring)
+        self.wave = (x, y, 6 + part * max(40.0, self.winfo_width() * 0.7), 0.35 * (1 - part))
+        self.paint()
+        self.play = self.after(22, lambda: self._bounce(step + 1, x, y))
+
+class Slider(tk.Canvas):
+    """Mac style on/off switch with its label. The knob slides over."""
+    def __init__(self, parent, text, on, command):
+        self.scale = ctk.ScalingTracker.get_widget_scaling(parent)
+        s = self.scale
+        super().__init__(parent, width=round(250 * s), height=round(26 * s), bg=backing(parent), highlightthickness=0, bd=0, cursor="hand2", takefocus=0)
+        self.on, self.command, self.at, self.pics = on, command, float(on), []
+        self.track, self.knob = self.create_image(0, round(3 * s), anchor="nw"), self.create_image(0, round(3 * s), anchor="nw")
+        self.create_text(round(46 * s), round(13 * s), anchor="w", text=text, fill=TEXT, font=(UI_FONT, -round(12 * s)))
+        self.bind("<Button-1>", self.flip)
+        self.paint()
+
+    def paint(self):
+        s, w, h = self.scale, round(36 * self.scale), round(20 * self.scale)
+        color = "#%02x%02x%02x" % tuple(int(v) for v in rgb(PILL) * (1 - self.at) + rgb(ACCENT) * self.at)
+        stretch = 4 * s * (1 - abs(2 * self.at - 1))      # the knob gets longer on the way, like a drop
+        left = 2 * s + self.at * (w - h)
+        self.pics = [tk.PhotoImage(master=self, data=bubble_png(w, h, (0.5, 0.5, w - 0.5, h - 0.5), 99, color, 0.95)),
+                     tk.PhotoImage(master=self, data=bubble_png(w, h, (max(1.5, left - stretch / 2), 2.0 * s, min(w - 1.5, left + h - 4 * s + stretch / 2), h - 2.0 * s), 99, "#f4f3ff", 1.0))]
+        self.itemconfigure(self.track, image=self.pics[0]); self.itemconfigure(self.knob, image=self.pics[1])
+
+    def flip(self, event=None):
+        self.on = not self.on
+        self.slide()
+        self.command(self.on)
+
+    def slide(self):
+        goal = float(self.on)
+        self.at = goal if abs(goal - self.at) < 0.04 else self.at + (goal - self.at) * 0.42
+        self.paint()
+        if self.at != goal: self.after(16, self.slide)
 
 class Panel(tk.Toplevel):
     """Small fixed panel over the game, above the range number. Clicks go through it.
@@ -2657,6 +2838,7 @@ class Panel(tk.Toplevel):
             self.update_idletasks()
             self.attributes("-alpha", 0.9)       # first, it resets the style below
             hwnd = self.hwnd = int(self.wm_frame(), 16)
+            make_glass(hwnd, None)
             # see-through for the mouse, never the active window, not in the taskbar
             user32.SetWindowLongW(hwnd, -20, user32.GetWindowLongW(hwnd, -20) | 0x20 | 0x80000 | 0x08000000 | 0x80)
             self.spot = place
@@ -2752,18 +2934,41 @@ class App(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("Cheating Chuds")
-        self.geometry("800x420" + self._saved_spot())
-        self.minsize(740, 400)
+        self._iconbitmap_method_called = True    # keep customtkinter from putting its own icon back
+        croc = cv2.imdecode(np.frombuffer(base64.b64decode(CROC), np.uint8), cv2.IMREAD_UNCHANGED)
+        self.croc = {n: tk.PhotoImage(master=self, data=cv2.imencode(".png", cv2.resize(croc, (n, n), interpolation=cv2.INTER_AREA))[1].tobytes())
+                     for n in (16, 32, 48, round(30 * ctk.ScalingTracker.get_widget_scaling(self)))}
+        self.iconphoto(True, self.croc[48], self.croc[32], self.croc[16])
+        self.overrideredirect(True)              # the title bar is drawn below
+        self.geometry("800x460" + self._saved_spot())
+        self.minsize(740, 440)
         self.attributes("-topmost", True)
         self.configure(fg_color=BG)
+        self.big, self.grab = None, None
         self.grid_columnconfigure(1, weight=1)
-        self.grid_rowconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
 
-        side = ctk.CTkFrame(self, fg_color=SIDE, corner_radius=0, width=150)
-        side.grid(row=0, column=0, sticky="ns")
+        bar = ctk.CTkFrame(self, fg_color=BG, corner_radius=0, height=46)
+        bar.grid(row=0, column=0, columnspan=2, sticky="ew")
+        bar.pack_propagate(False)
+        face = tk.Label(bar, image=list(self.croc.values())[-1], bg=BG, bd=0)
+        face.pack(side="left", padx=(14, 8), pady=(6, 0))
+        name = ctk.CTkLabel(bar, text="Cheating Chuds", font=F(15, "bold"), text_color=TEXT)
+        name.pack(side="left", pady=(6, 0))
+        self.top_buttons = {}
+        for icon, color, cmd in (("\uE8BB", STOP, self.on_close), ("\uE922", PILL, self.zoom), ("\uE921", PILL, self.shrink)):
+            button = self.top_buttons[icon] = Bubble(bar, icon=icon, fg_color=color, command=cmd, width=30, height=30, font=(UI_FONT, 9))
+            button.pack(side="right", padx=(0, 14 if cmd == self.on_close else 8), pady=(6, 0))
+        self.status_pill = ctk.CTkLabel(bar, text="idle", fg_color=PILL, corner_radius=12, height=26,
+                                        text_color=TEXT, font=F(12, "bold"))
+        self.status_pill.pack(side="right", padx=(0, 14), pady=(6, 0))
+        for part in (bar, face, name):
+            part.bind("<Button-1>", self._grab); part.bind("<B1-Motion>", self._drag)
+            part.bind("<Double-Button-1>", lambda e: self.zoom())
+
+        side = ctk.CTkFrame(self, fg_color=BG, corner_radius=0, width=160)
+        side.grid(row=1, column=0, sticky="ns", pady=(8, 0))
         side.pack_propagate(False)
-        ctk.CTkLabel(side, text="Cheating Chuds", font=F(16, "bold"), text_color=TEXT
-                     ).pack(anchor="w", padx=16, pady=(18, 16))
         self.nav_rows = {}
         for name, icon in self.pages:
             self.nav_rows[name] = self._side_row(side, icon, name, lambda n=name: self.show(n))
@@ -2773,16 +2978,9 @@ class App(ctk.CTk):
             self._side_row(side, icon, text, cmd, side="bottom", pady=2)
 
         main = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
-        main.grid(row=0, column=1, sticky="nsew", padx=18, pady=(14, 12))
+        main.grid(row=1, column=1, sticky="nsew", padx=(8, 18), pady=(8, 12))
         main.grid_columnconfigure(0, weight=1)
         main.grid_rowconfigure(1, weight=1)
-        top = ctk.CTkFrame(main, fg_color=BG)
-        top.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        self.page_title = ctk.CTkLabel(top, text="", font=F(20, "bold"), text_color=TEXT)
-        self.page_title.pack(side="left")
-        self.status_pill = ctk.CTkLabel(top, text="idle", fg_color=PILL, corner_radius=12, height=26,
-                                        text_color=TEXT, font=F(12, "bold"))
-        self.status_pill.pack(side="right")
         self.frames = {}
         for name, _ in self.pages:
             self.frames[name] = ctk.CTkFrame(main, fg_color=BG)
@@ -2793,8 +2991,12 @@ class App(ctk.CTk):
         self.error_lbl = ctk.CTkLabel(main, text="", text_color=DANGER, font=F(12), anchor="w", height=16)
         self.error_lbl.grid(row=2, column=0, sticky="ew")
 
+        corner = tk.Label(self, text="\uE788", font=(ICON_FONT, 9), fg=MUTED, bg=BG, cursor="size_nw_se")
+        corner.place(relx=1.0, rely=1.0, anchor="se", x=-3, y=-3)
+        corner.bind("<Button-1>", self._grab); corner.bind("<B1-Motion>", self._stretch)
         self.hidden = False
         self.show("Farm")
+        self.after(10, self._dress)
         self.overlay = Panel(self)
         self.boxes = Boxes(self)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -2810,42 +3012,88 @@ class App(ctk.CTk):
                 return f"+{spot[0]}+{spot[1]}"
         return "+40+40"
 
+    # ---- the window itself ----
+    def _dress(self):
+        """Glass, and a place in the taskbar, which a window without the normal title bar does not get."""
+        self.update_idletasks()
+        self.hwnd = int(self.wm_frame(), 16)
+        make_glass(self.hwnd)
+        user32.ShowWindow(self.hwnd, 0)
+        user32.SetWindowLongW(self.hwnd, -20, user32.GetWindowLongW(self.hwnd, -20) & ~0x80 | 0x40000)
+        user32.SetWindowLongW(self.hwnd, -16, user32.GetWindowLongW(self.hwnd, -16) | 0x20000 | 0x80000)      # can be minimized
+        api = ctypes.WinDLL("user32")            # Tk gives a window without title bar no icon, so hand it over
+        api.CreateIconFromResourceEx.restype = ctypes.c_void_p
+        api.SendMessageW.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p]
+        croc = cv2.imdecode(np.frombuffer(base64.b64decode(CROC), np.uint8), cv2.IMREAD_UNCHANGED)
+        for kind, n in ((0, 16), (1, 48)):
+            png = cv2.imencode(".png", cv2.resize(croc, (n, n), interpolation=cv2.INTER_AREA))[1].tobytes()
+            icon = api.CreateIconFromResourceEx(png, len(png), 1, 0x30000, n, n, 0)
+            if icon: api.SendMessageW(self.hwnd, 0x80, kind, icon)
+        user32.ShowWindow(self.hwnd, 5)
+
+    def _grab(self, event):
+        self.grab = event.x_root, event.y_root, self.winfo_x(), self.winfo_y(), self.winfo_width(), self.winfo_height()
+
+    def _drag(self, event):
+        if self.grab and not self.big:
+            tk.Wm.geometry(self, f"+{self.grab[2] + event.x_root - self.grab[0]}+{self.grab[3] + event.y_root - self.grab[1]}")
+
+    def _stretch(self, event):
+        if not self.grab or self.big: return
+        scale = ctk.ScalingTracker.get_window_scaling(self)
+        wide = max(round(740 * scale), self.grab[4] + event.x_root - self.grab[0])
+        tall = max(round(440 * scale), self.grab[5] + event.y_root - self.grab[1])
+        tk.Wm.geometry(self, f"{wide}x{tall}")
+
+    def shrink(self):
+        user32.ShowWindow(self.hwnd, 6)
+
+    def zoom(self):
+        """Fill the screen without covering the taskbar, or go back."""
+        if self.big: tk.Wm.geometry(self, self.big); self.big = None
+        else:
+            class Info(ctypes.Structure): _fields_ = [("size", wintypes.DWORD), ("whole", wintypes.RECT), ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+            api = ctypes.WinDLL("user32")
+            api.MonitorFromWindow.restype = ctypes.c_void_p
+            info = Info(size=ctypes.sizeof(Info))
+            api.GetMonitorInfoW(ctypes.c_void_p(api.MonitorFromWindow(ctypes.c_void_p(self.hwnd), 2)), ctypes.byref(info))
+            r = info.work
+            self.big = f"{self.winfo_width()}x{self.winfo_height()}+{self.winfo_x()}+{self.winfo_y()}"
+            tk.Wm.geometry(self, f"{r.right - r.left}x{r.bottom - r.top}+{r.left}+{r.top}")
+        self.top_buttons["\uE922"].itemconfigure(self.top_buttons["\uE922"].mark, text="\uE923" if self.big else "\uE922")
+
     def show(self, page):
         self.frames[page].tkraise()
-        self.page_title.configure(text=page)
-        for name, parts in self.nav_rows.items():
-            for part in parts: part.configure(fg_color=ACCENT if name == page else "transparent")
+        for name, row in self.nav_rows.items(): row.configure(fg_color=ACCENT, clear=name != page)
 
     # ---- pieces ----
     def _side_row(self, parent, icon, text, cmd, **pack):
-        row = ctk.CTkFrame(parent, fg_color="transparent", corner_radius=10, height=38, cursor="hand2")
+        row = Bubble(parent, text, cmd, icon=icon, clear=True, height=38, font=F(13), corner_radius=12)
         row.pack(**{"fill": "x", "padx": 10, "pady": 2, **pack})
-        row.pack_propagate(False)
-        mark = ctk.CTkLabel(row, text=icon, font=(ICON_FONT, 14), text_color=TEXT, width=20)
-        mark.pack(side="left", padx=(12, 10))
-        label = ctk.CTkLabel(row, text=text, font=F(13), text_color=TEXT)
-        label.pack(side="left")
-        for part in (row, mark, label): part.bind("<Button-1>", lambda e: cmd())
-        return (row,)
+        return row
+
+    def _glass(self, parent):
+        """A see-through card with light on its upper edge."""
+        card = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=16, border_width=1, border_color=EDGE)
+        tk.Frame(card, bg="#77779a", height=1).place(relx=0.03, y=0, relwidth=0.94)
+        return card
 
     def _card(self, parent, title, **grid):
-        card = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=14, border_width=1, border_color=EDGE)
+        card = self._glass(parent)
         card.grid(**{"sticky": "nsew", **grid})
         head = ctk.CTkFrame(card, fg_color="transparent")
         head.pack(fill="x", padx=14, pady=(10, 6))
         ctk.CTkLabel(head, text=title, font=F(14, "bold"), text_color=TEXT, height=20).pack(side="left")
         return card
 
-    def _button(self, parent, text, cmd, accent=False, **size):
-        return ctk.CTkButton(parent, text=text, command=cmd, fg_color=ACCENT if accent else PILL,
-                             hover_color=HOVER if accent else EDGE, text_color=TEXT,
-                             **{"corner_radius": 10, "height": 30, "width": 84, "font": F(12, "bold"), **size})
+    def _button(self, parent, text, cmd, accent=False, **look):
+        return Bubble(parent, text, cmd, fg_color=ACCENT if accent else PILL, **{"font": F(12, "bold"), **look})
 
     # ---- pages ----
     def _build_farm(self, page):
         page.grid_columnconfigure((0, 1), weight=1, uniform="half")
         page.grid_rowconfigure(2, weight=1)
-        card = ctk.CTkFrame(page, fg_color=CARD, corner_radius=14, border_width=1, border_color=EDGE)
+        card = self._glass(page)
         card.grid(row=0, column=0, columnspan=2, sticky="ew")
         self.farm_btn = self._button(card, "Start", toggle_farm, accent=True, height=44, width=190, font=F(16, "bold"))
         self.farm_btn.pack(side="left", padx=12, pady=12)
@@ -2864,14 +3112,13 @@ class App(ctk.CTk):
             ctk.CTkLabel(box, text=title, font=F(12, "bold"), text_color=MUTED, height=18
                          ).grid(row=0, column=0, sticky="w", padx=4, pady=(0, 3))
             self.drops[key] = self._button(box, "", lambda k=key: self._drop(k), anchor="w", height=34,
-                                           width=60, font=F(12), border_width=1, border_color=EDGE)
+                                           width=60, font=F(12), corner_radius=12)
             self.drops[key].grid(row=1, column=0, sticky="ew")
-            panel = self.panels[key] = ctk.CTkFrame(page, fg_color=CARD, corner_radius=14,
+            panel = self.panels[key] = ctk.CTkFrame(page, fg_color=CARD, corner_radius=16,
                                                     border_width=1, border_color=ACCENT)
             panel.grid_columnconfigure(tuple(range(5)), weight=1, uniform="chip")
             for i, name in enumerate(names):
-                chip = self._button(panel, name, lambda k=key, n=name: self._flip(k, n), width=50, font=F(12),
-                                    corner_radius=6)
+                chip = self._button(panel, name, lambda k=key, n=name: self._flip(k, n), width=50, font=F(12), height=28)
                 chip.grid(row=i // 5, column=i % 5, sticky="ew", padx=(12 if i % 5 == 0 else 3, 12 if i % 5 == 4 else 3),
                           pady=(12 if i < 5 else 3, 3))
                 self.chips[key, name] = chip
@@ -2884,11 +3131,7 @@ class App(ctk.CTk):
         box.pack(fill="x", padx=14)
         box.grid_columnconfigure((0, 1), weight=1, uniform="half")
         for i, (key, label) in enumerate(self.steps):
-            on = ctk.BooleanVar(value=cfg[key])
-            ctk.CTkSwitch(box, text=label, variable=on, font=F(12), text_color=TEXT, progress_color=ACCENT,
-                          fg_color=PILL, button_color=TEXT, button_hover_color=TEXT, height=24,
-                          command=lambda k=key, v=on: self._save(k, v.get())
-                          ).grid(row=i % 4, column=i // 4, sticky="w", pady=3)
+            Slider(box, label, cfg[key], lambda on, k=key: self._save(k, on)).grid(row=i % 5, column=i // 5, sticky="w", pady=2)
 
     def _drop(self, key):
         """Open this list, or close it when it is open already."""
@@ -2917,7 +3160,7 @@ class App(ctk.CTk):
 
     def _paint(self, key, name):
         on = name in cfg[key]
-        self.chips[key, name].configure(fg_color=ACCENT if on else PILL, hover_color=HOVER if on else EDGE)
+        self.chips[key, name].configure(fg_color=ACCENT if on else PILL)
 
     def _build_circle(self, page):
         page.grid_columnconfigure(0, weight=1)
@@ -2931,7 +3174,7 @@ class App(ctk.CTk):
         row.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="stat")
         self.stats = []
         for i, name in enumerate(("Reached", "Missed", "One every", "Next in")):
-            box = ctk.CTkFrame(row, fg_color=CARD, corner_radius=14, border_width=1, border_color=EDGE)
+            box = self._glass(row)
             box.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 6, 0 if i == 3 else 6))
             ctk.CTkLabel(box, text=name, font=F(11), text_color=MUTED).pack(anchor="w", padx=14, pady=(8, 0))
             self.stats.append(ctk.CTkLabel(box, text="-", font=F(20, "bold"), text_color=TEXT))
@@ -2944,7 +3187,7 @@ class App(ctk.CTk):
         self.key_labels = {}
         for i, (feat, label) in enumerate((("farm_key", "Auto Farm on / off"), ("hover_key", "2x circle on / off"),
                                             ("teach_key", "Teach floor (right)"), ("wrong_key", "Wrong floor (never shoot)"))):
-            card = ctk.CTkFrame(page, fg_color=CARD, corner_radius=14, border_width=1, border_color=EDGE)
+            card = self._glass(page)
             card.grid(row=i, column=0, sticky="ew", pady=(0, 8))
             ctk.CTkLabel(card, text=label, text_color=TEXT, font=F(14, "bold")).pack(side="left", padx=16, pady=12)
             self._button(card, "Clear", lambda f=feat: self.clear_key(f)).pack(side="right", padx=(6, 14))
@@ -3012,7 +3255,7 @@ class App(ctk.CTk):
     def on_close(self):
         stop_flag.set()
         _hold_w(False)
-        if self.state() == "normal": self._save("window", [self.winfo_x(), self.winfo_y()])
+        if not self.big and not user32.IsIconic(self.hwnd): self._save("window", [self.winfo_x(), self.winfo_y()])
         self.destroy()
 
     def _put(self, widget, **new):
@@ -3028,8 +3271,7 @@ class App(ctk.CTk):
             ph = state["farm_phase"]
             clks = state["clicks"]; err = state["error"]
         for btn, on in ((self.farm_btn, farm), (self.hover_btn, hov)):
-            self._put(btn, text="Stop" if on else "Start", fg_color=STOP if on else ACCENT,
-                          hover_color="#c23b51" if on else HOVER)
+            self._put(btn, text="Stop" if on else "Start", fg_color=STOP if on else ACCENT)
         self._put(self.farm_phase_lbl, text=ph, text_color=TEXT if farm else MUTED)
         if not hov: text, color = "off", MUTED
         elif not foc: text, color = "can't find Roblox, open the game", WARN
@@ -3045,7 +3287,7 @@ class App(ctk.CTk):
         if running != self.hidden:
             # The window stays on top of the game, so keep it out of the bot's own pictures while it runs.
             self.hidden = running
-            user32.SetWindowDisplayAffinity(user32.GetParent(self.winfo_id()), 0x11 if running else 0)
+            user32.SetWindowDisplayAffinity(int(self.wm_frame(), 16), 0x11 if running else 0)
         self.after(120, self.tick)
 
 def keep_running(worker):
@@ -3090,6 +3332,8 @@ def main():
     threading.Thread(target=keep_running, args=(hover_worker,), daemon=True).start()
     threading.Thread(target=keep_running, args=(farm_worker,), daemon=True).start()
     threading.Thread(target=keep_running, args=(update_worker,), daemon=True).start()
+    if not getattr(sys, "frozen", False):        # run by python: do not share python's place and icon in the taskbar
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("CheatingChuds")
     App().mainloop()
     stop_flag.set()
 

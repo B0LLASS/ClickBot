@@ -6,6 +6,7 @@ if exist build rmdir /s /q build
 if exist "Cheating Chuds.spec" del "Cheating Chuds.spec"
 
 python -m PyInstaller --onefile --noconsole --name "Cheating Chuds" ^
+  --icon croc.ico ^
   --collect-all customtkinter ^
   --collect-all bettercam ^
   --collect-all cv2 ^
