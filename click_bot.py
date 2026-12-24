@@ -1460,6 +1460,7 @@ def scope_objects(hsv):
     yy, xx = np.ogrid[:view_side, :view_side]
     inside = (yy - c) ** 2 + (xx - c) ** 2 < (c * 0.435 / view_part) ** 2
     top = int((hunt["sign"] + wall_gap - 0.5) * H / k + c) if hunt["travel"] == "top" and hunt["sign"] is not None else int(0.36 * view_side)
+    if hunt["want"] == "Subzero" and ice_wall(hsv): top = max(top, int((ice_wall(hsv) - 0.07 - 0.5) * H / k + c))     # its walls have the floor's colour
     top = min(view_side - 1, max(0, top))
     floor = (matches_look(hue, sat, look) & inside & (val > 90)).astype(np.uint8)
     floor[:top] = 0
@@ -1557,6 +1558,10 @@ START_LOOKS = {"Alien Planet": {                # learned from recordings, so th
     "Ancient": ["DBMJJ0QOPF4OOEkJJB0CFAsCEgkDEgkCEQcFEAUJEAUJEwYGFAkCFRUHFDcuEkhAEDcwEBoNEBQCDxIEERIJFBIRFBEZEBAbDQ8XDhARDg4MCQkJBAIJAAIHBRET", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAQGAAgdABtLACprAzBkBDA/BC4aBSkKBiYyBSdOBCVIAhsqAAwQAAMAAAAAAAAAAAAAAAAAAAAJ", "DxMNK1EfP3cmOWQaJC4GGQ0AFgwAEwkAEwgAFA0AFRMGFRUIExYJERgOEB0SDx0QChcJCxIADQ8ADA0ACRYIDR0MEhkKEQ0GCwYGBwgGBAYHAAAJAAAKBAQICjYA", "Bw0JFywOIj0OHy8IExMCDAkFCw4KCxUMDhUIDxIEEBAGERMJEx0RFConFDpDFkJLHDc2ICgWHyIHGx8DGyEMGSkXEysdDB8bCQ0TCAoNBgkLBAYJAwIHAQUFAhAL", "BhcJGz4NLFQNLUMKICIIFx8QFSMWFRwUFxQNGBMJFhMIFRIKFRMKFBcIEigkDzE0DyUoERYOERUEFR8FGigOFyIhEBgqDBQiCxQZCxUVCRkPBhoPBBQMAgwHAyMG"],
     "Divine": ["AAAHAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIHABwPExwTIBsSMCwYWlgma2wqR0sdBRISAAAPABcM", "FQ4BKCcCMjUBKCgAFg4AEQUAEAMADwMADwQADwQAEQMAEgQAEwYAExMYETJHDkNhDDhPDSgnDyMPEB0BEBsBER4KDx4SCxgVDhIRFhsNGSAMFBcLDwcHDgQEAA8L"],
     "nothing": ["AAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQABAcACQcADQQADwAADQAACwYACgoABgoAAAoAAAsEAA4HAA5YAA2YAAuYAAdZAAAQAAAOAAALAAANAAAPAAAMAAAA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABgYADA8AEBMAERYLFB0PGCALGB0AGRcAHBEAIhMAPlUAUHsJQGUdHzQnDxwdBgYJAAAAAAAAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM1AAU38AUHgQNU8XGycQBwAAAAAAAAAAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA0AACUZCDEnCykiCB4SAB0GAB4AACBGAByDABSOAAtaAAASAAAAAAAAAAAAAAAAAAAAAAAA"],
+}, "Subzero": {
+    "Divine": ["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEQ4AGxUAHBMHJRIQLhsZLCY4IS5UGDBgESxpCiZfBBk4AAcJAAAAAAAAAAAAAAAAAAQA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAALisGQjkJMi0HHyIGKSwMIzAaGDAwGDRHFTxVDTpNBSksBBAEAAAAAAAAAAAAAAAAAAUA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADQkAFxoAHCUhGig8ESVqBhqOAAl9AABFAAAVAAAAAAAAAAAAAAAAAAAA"],
+    "Cosmic": ["AwAACQMAFTJCIlJlKE1WJy8nJhYDIhAAHQwAGgcAGwMAHwAAIQQAIggAIwwEIg0GIA4EIBQLHhYQFg8LCgYABQUABQMAAwAAAAAAAAAAAAAAAAAAAAAAAAAABC0A", "BwAAFwkAK00YOHUoN2YnLTIVJA0AIQcAHQgDGQkEGQcDHAMAHwMAHwcAJxMALhgAJhIAGQoAEgsACgkABwUABQAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAwAAAC4A"],
+    "nothing": ["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABBIAWlgNf3oSWloNBxYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABQA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAANE44THxUPG9EFjgbAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE00KHG0OFVAKNzIyT0xIO0g2DykOAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAcA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGgAAVGEAcIkAUWEAFQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"],
 }}
 NOTHING = "nothing"                              # looks of things that never show a rarity
 
@@ -1968,6 +1973,20 @@ def sky_end(hsv):
     gaps = np.flatnonzero(np.diff(found) > 0.12 * h)            # a cloud may lie in between
     return float(found[gaps[0] if len(gaps) else -1] / h + 0.18)
 
+ice = {"of": None, "at": 0.0}
+
+def ice_wall(hsv):
+    """How far down (0 to 1) the dark blue back wall of Subzero ends, or 0 when it is not in view. No other world has it."""
+    if ice["of"] is not hsv:
+        h = hsv.shape[0] * 480 // hsv.shape[1]
+        small = cv2.resize(hsv, (480, h), interpolation=cv2.INTER_NEAREST)
+        sides = np.r_[240-int(h*0.35):240-int(h*0.2), 240+int(h*0.2):240+int(h*0.35)]
+        rows = small[int(h*0.18):int(h*0.93)][:, sides]
+        blue = (rows[..., 0] >= 108) & (rows[..., 0] <= 118) & (rows[..., 1] > 190) & (rows[..., 2] > 70) & (rows[..., 2] < 215)
+        found = np.flatnonzero(blue.mean(axis=1) > 0.35)
+        ice.update(of=hsv, at=float(found[-1] / h + 0.18) if len(found) else 0.0)
+    return ice["at"]
+
 def level_out(hsv):
     """Looking at the ground or the sky, whatever got the aim there: turn back to the animals. True when it had to."""
     if hunt["shown"] or hunt["hold"] or hunt["ups"] > 5: return False
@@ -1975,6 +1994,8 @@ def level_out(hsv):
     # An animal can hide the sign for a moment, and close below the sign there is no sky either.
     if end == 0 and hunt["sign"] is not None and hunt["blind"] < 3: return False
     most, right = (0.32, 0.20) if hunt["travel"] == "top" else (0.60, 0.42)      # at the range wall the sky ends higher
+    if hunt["want"] == "Subzero" and hunt["travel"] == "there":      # its wall is as blue as the sky
+        end, most, right = ice_wall(hsv) or (0.95 if end else 0.0), 0.66, 0.56
     if 0 < end <= most:
         if hunt["lost"]: hunt["pos"][1] = (right - end) * h     # level again, count from here
         hunt.update(lost=False, ups=0)
@@ -2037,6 +2058,9 @@ def scope_step(hsv, rarities, now, worlds=()):
                 hunt["shown"] = 0
         hunt.update(sign=down, side=side, shown=hunt["shown"] + 1, blind=0)
     elif hunt["glide"] is None: hunt["shown"] = 0
+    if hunt["travel"] == "top" and hunt["sign"] is None and (not worlds or "Subzero" in worlds) and ice_wall(hsv):
+        # The last world, and the Lucky Snipe button covers its name. It has no range wall when all of it is in reach.
+        hunt.update(world="Subzero", want="Subzero", travel="there", floor=None, targets=[], checked=[])
     if hunt["glide"] is None: hunt["from"] = None
     ready = now >= hunt["skip"] and hunt["mode"] not in ("probe", "measure")
     seen = find_rarity(hsv, RARITY_SHAPES) if ready else None
